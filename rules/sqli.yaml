@@ -1,0 +1,11 @@
+rules:
+  - id: flask-sqli-fstring
+    languages: [python]
+    severity: ERROR
+    message: Possible SQL injection -- user input in an f-string query
+    metadata:
+      cwe: "CWE-89"
+      pattern_key: sqli
+      owasp: "A03:2021 Injection"
+    patterns:
+      - pattern: $CON.execute(f"...")

@@ -1,0 +1,11 @@
+rules:
+  - id: flask-debug-enabled
+    languages: [python]
+    severity: WARNING
+    message: Flask debug mode is enabled
+    metadata:
+      cwe: "CWE-489"
+      pattern_key: debug
+      owasp: "A05:2021 Security Misconfiguration"
+    patterns:
+      - pattern: $APP.run(..., debug=True, ...)

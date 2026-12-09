@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Scan outputs and reports
+out/
+
+# Runtime databases (lab.db and the framework's SQLite store)
+*.db
+
+# Step 14: ML dataset and trained models
+data/
+models/

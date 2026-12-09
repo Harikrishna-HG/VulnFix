@@ -1,0 +1,20 @@
+rules:
+  - id: flask-reflected-xss
+    languages: [python]
+    severity: ERROR
+    message: Possible reflected XSS -- user input returned without escaping
+    metadata:
+      cwe: "CWE-79"
+      pattern_key: xss
+      owasp: "A03:2021 Injection"
+    patterns:
+      - pattern: |
+          return f"...{$X}..."
+      # A placeholder already wrapped in markupsafe's escape() is safe, so the
+      # rescan after a fix comes back clean. Checked per placeholder:
+      # f"{escape(a)} {b}" is still reported because of {b}.
+      - metavariable-pattern:
+          metavariable: $X
+          patterns:
+            - pattern-not: escape(...)
+            - pattern-not: markupsafe.escape(...)

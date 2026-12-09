@@ -1,0 +1,4 @@
+pattern,cwe,file,line,route,note
+sqli,CWE-89,lab_app/app.py,26,/user,user input in f-string query
+xss,CWE-79,lab_app/app.py,37,/hello,unescaped user input in response
+debug,CWE-489,lab_app/app.py,42,/,flask debug mode enabled

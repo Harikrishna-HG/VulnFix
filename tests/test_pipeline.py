@@ -7,6 +7,7 @@ import builtins
 import shutil
 import subprocess
 
+import openpyxl
 import pytest
 
 from framework import approval, cli, db
@@ -71,6 +72,10 @@ def test_full_cycle_then_rescan_resolves(lab, store, tmp_path, monkeypatch, caps
     # Raw HTML may appear only inside code blocks, where Markdown shows it literally.
     outside_code = "".join(md.split("```")[::2])
     assert "<script>" not in outside_code and "&lt;script&gt;" in outside_code
+    cli.main(["report", "--scan", "1", "--out", "out/report.xlsx"])
+    book = openpyxl.load_workbook(tmp_path / "out" / "report.xlsx")
+    decisions = [r[7] for r in book["Patches"].iter_rows(min_row=4, values_only=True)]
+    assert decisions == ["approved"] * 3                 # one row per patch, after the header
 
     # The developer applies the approved diffs, then rescans.
     for patch in (1, 2, 3):

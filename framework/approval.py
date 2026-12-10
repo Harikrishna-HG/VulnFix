@@ -84,8 +84,11 @@ def approve(patch_id: int, approver: str, ask=None) -> str:
         print(f"snapshot hash {snap}")
         print()
         print(ctx["diff"])
-        approved = _ask_yes_no(ask)
-        reason = ask("Reason: ").strip()
+        try:
+            approved = _ask_yes_no(ask)
+            reason = ask("Reason: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("\nno decision recorded") from None
         decision = "approved" if approved else "rejected"
 
         con.execute(

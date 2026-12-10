@@ -68,15 +68,15 @@ def cmd_scan(args):
 
 
 def _ml_score(project: pathlib.Path, m: dict):
-    """Advisory triage score for the flagged line; None until a model exists."""
+    """Advisory triage score for the flagged statement; None until a model exists."""
     if not (m["file"] and m["line"]):
         return None
-    from framework.ml.predict import score
+    from framework.ml.predict import score, statement
     try:
-        lines = (project / m["file"]).read_text(encoding="utf-8").splitlines()
-        return score(lines[m["line"] - 1].strip())
-    except (OSError, IndexError, UnicodeDecodeError):
+        code = statement((project / m["file"]).read_text(encoding="utf-8"), m["line"])
+    except (OSError, UnicodeDecodeError):
         return None
+    return score(code) if code else None
 
 
 def _resolve_previous(con, project: pathlib.Path, scan_id: int, current: set) -> list[int]:
@@ -177,6 +177,24 @@ def cmd_validate(args):
     print(f"finding {r['finding']} is now '{r['status']}'")
 
 
+def cmd_evaluate(args):
+    from framework import evaluate
+    from framework.report import confusion_table, eval_tables
+    ev = evaluate.for_scan(args.scan)
+    if ev is None:
+        raise SystemExit(f"scan {args.scan}: its project has no {evaluate.LABELS} "
+                         "(the list of vulnerabilities known to be present), so there is "
+                         "nothing to compare with")
+    print(f"scan {args.scan} compared with {ev['labels_file']}")
+    for caption, headers, rows in eval_tables(ev):
+        print(f"\n{caption}\n" + _table(headers, rows))
+    for tool, m in ev["tools"].items():
+        if m is not None:
+            caption, headers, rows = confusion_table(f"confusion matrix: {tool}",
+                                                     [[m["tn"], m["fp"]], [m["fn"], m["tp"]]])
+            print(f"\n{caption}\n" + _table(headers, rows))
+
+
 def cmd_report(args):
     from framework.report import report
     report(args.scan, args.out)
@@ -212,9 +230,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--patch", type=int, required=True)
     s.set_defaults(func=cmd_validate)
 
+    s = sub.add_parser("evaluate", help="compare a scan with the project's labels.csv")
+    s.add_argument("--scan", type=int, required=True)
+    s.set_defaults(func=cmd_evaluate)
+
     s = sub.add_parser("report", help="write a report for a scan")
     s.add_argument("--scan", type=int, required=True)
-    s.add_argument("--out", required=True, help="report file: .html (default) or .md")
+    s.add_argument("--out", required=True, help="report file: .html (default), .md or .xlsx")
     s.set_defaults(func=cmd_report)
     return p
 

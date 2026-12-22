@@ -1,8 +1,9 @@
+# Reflected XSS (CWE-79): a value returned inside an f-string with no escaping.
 rules:
   - id: flask-reflected-xss
     languages: [python]
     severity: ERROR
-    message: Possible reflected XSS -- user input returned without escaping
+    message: Possible reflected XSS -- a value is returned in HTML without escaping
     metadata:
       cwe: "CWE-79"
       pattern_key: xss

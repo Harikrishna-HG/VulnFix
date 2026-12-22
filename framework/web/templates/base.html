@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}VulnFix{% endblock %} - VulnFix</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="{{ url_for('scans') }}">VulnFix</a>
+    <span class="tagline">Web vulnerability detection and developer-approved remediation</span>
+    <nav><a href="{{ url_for('scans') }}">Scans</a></nav>
+  </header>
+
+  <main>
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+        <p class="flash {{ category }}" role="status">{{ message }}</p>
+      {% endfor %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer>
+    Running on 127.0.0.1 only. The ML score is advisory: no code is changed
+    without your approval, and the original project is never modified.
+  </footer>
+</body>
+</html>

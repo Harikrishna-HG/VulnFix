@@ -1,10 +1,12 @@
-"""Tests for the template fixes (build-guide Step 8).
+"""Tests for the template fixes.
 
-Each template must fix its exact shape and decline everything else.
+Each template must fix its exact shape, produce a file that still parses,
+and decline (return None) everything else.
 """
 import pytest
 
-from framework.patches import TEMPLATES, make_diff, read_source
+from framework import VulnFixError
+from framework.patches import TEMPLATES, make_diff, project_file, read_source
 from tests.conftest import LAB, LAB_LINES
 
 APP = read_source(LAB / "app.py")
@@ -102,3 +104,11 @@ def test_diff_is_a_unified_diff_relative_to_the_project():
     assert diff.startswith("--- a/app.py\n+++ b/app.py\n@@")
     assert "-    app.run(host=\"127.0.0.1\", port=5000, debug=True)\n" in diff
     assert "+    app.run(host=\"127.0.0.1\", port=5000, debug=False)\n" in diff
+
+
+def test_project_file_stays_inside_the_project(lab, tmp_path):
+    (tmp_path / "outside.py").write_text("x = 1\n")
+    assert project_file(lab, "app.py") == (lab / "app.py").resolve()
+    for bad in ("../outside.py", str(tmp_path / "outside.py"), "missing.py", "."):
+        with pytest.raises(VulnFixError, match="not a file inside"):
+            project_file(lab, bad)

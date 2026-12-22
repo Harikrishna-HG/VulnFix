@@ -1,63 +1,98 @@
-"""Merge duplicate findings and set priority (build-guide Step 6).
+"""Correlate: give each finding a stable identity, merge duplicates, set priority.
 
-This matching rule is the design's weakest point; your risk register (R3) says
-so. State its limits in the report: it relies on Flask's decorator route style.
+    place()        find the function around each finding (its "handler"),
+                   and that handler's Flask route and query parameter
+    fingerprint()  sha256(pattern | file | handler): no line number, so code
+                   edited above a finding does not change its identity, and
+                   a later scan recognises the same vulnerability
+    dedupe()       one finding per fingerprint
+    priority()     rule-based order, 1 = fix first; used whenever no ML score
+                   exists (the model is optional and advisory)
+
+Limitations: routes are read only from decorators with a literal path
+(@app.route("/x"), @bp.get("/x")); add_url_rule and class-based views are not
+mapped. Two findings of one pattern in one handler share a fingerprint, so
+they are merged; after the first is fixed, the rescan still reports the
+second and validation fails rather than hiding it.
 """
 from __future__ import annotations
 
 import ast
 import hashlib
+import logging
 import pathlib
-import re
-from dataclasses import dataclass
-from urllib.parse import urlparse
+from dataclasses import asdict, dataclass
 
+import config
 from framework.normaliser import Finding
 
-# Folders never treated as application source.
-SKIP = {".git", ".venv", "venv", "__pycache__", "out", "data", "models", ".pytest_cache"}
+log = logging.getLogger(__name__)
+
+MODULE = "<module>"          # handler name for code outside any function
 ROUTE_METHODS = {"route", "get", "post", "put", "patch", "delete"}
-SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
-MODULE = "<module>"   # handler name for code outside any function
+SEVERITY_RANK = {"high": 1, "medium": 2, "low": 3}
 
 
 @dataclass
 class Function:
-    file: str            # relative to the project root, forward slashes
+    """A function in the project's source, with what Flask routes it serves."""
+    file: str                # relative to the project root, forward slashes
     name: str
-    start: int           # the `def` line
+    start: int               # the `def` line
     end: int
-    routes: list[str]    # paths from @app.route("/path") decorators
+    routes: list[str]        # paths from @app.route("/path") decorators
+    param: str | None        # first request.args key it reads, if any
 
 
-def functions(project: str) -> list[Function]:
-    """Every function in the project's Python files, with its Flask routes."""
-    root = pathlib.Path(project)
-    out = []
-    for py in sorted(root.rglob("*.py")):
-        rel = py.relative_to(root)
-        if SKIP & set(rel.parts):
-            continue
-        try:
-            tree = ast.parse(py.read_text(encoding="utf-8"))
-        except (SyntaxError, UnicodeDecodeError):
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                out.append(Function(rel.as_posix(), node.name, node.lineno,
-                                    node.end_lineno, _routes(node)))
-    return out
+# --- reading the source ---------------------------------------------------------
 
-
-def _routes(node) -> list[str]:
+def _routes(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
     paths = []
     for dec in node.decorator_list:
         if (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)
                 and dec.func.attr in ROUTE_METHODS and dec.args
-                and isinstance(dec.args[0], ast.Constant)
-                and isinstance(dec.args[0].value, str)):
+                and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str)):
             paths.append(dec.args[0].value)
     return paths
+
+
+def _is_request_args(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Attribute) and node.attr == "args"
+            and isinstance(node.value, ast.Name) and node.value.id == "request")
+
+
+def query_param(node: ast.AST) -> str | None:
+    """The first request.args.get("x") / request.args["x"] key read in `node`."""
+    for n in ast.walk(node):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "get" and _is_request_args(n.func.value)
+                and n.args and isinstance(n.args[0], ast.Constant)
+                and isinstance(n.args[0].value, str)):
+            return n.args[0].value
+        if (isinstance(n, ast.Subscript) and _is_request_args(n.value)
+                and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)):
+            return n.slice.value
+    return None
+
+
+def functions(project: str | pathlib.Path) -> list[Function]:
+    """Every function in the project's Python files, with its routes."""
+    root = pathlib.Path(project)
+    out = []
+    for py in sorted(root.rglob("*.py")):
+        rel = py.relative_to(root)
+        if config.SNAPSHOT_SKIP_DIRS & set(rel.parts):
+            continue
+        try:
+            tree = ast.parse(py.read_text(encoding="utf-8"))
+        except (SyntaxError, UnicodeDecodeError, OSError):
+            log.warning("cannot parse %s; its findings get no handler", rel.as_posix())
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                out.append(Function(rel.as_posix(), node.name, node.lineno, node.end_lineno,
+                                    _routes(node), query_param(node)))
+    return out
 
 
 def handler_at(funcs: list[Function], file: str, line: int) -> Function | None:
@@ -66,86 +101,54 @@ def handler_at(funcs: list[Function], file: str, line: int) -> Function | None:
     return min(inside, key=lambda f: f.end - f.start, default=None)
 
 
-def _route_regex(path: str) -> re.Pattern:
-    # /user/<int:id> -> ^/user/[^/]+$ ; a trailing slash is optional.
-    parts = re.split(r"<[^>]+>", path.rstrip("/") or "/")
-    return re.compile("^" + "[^/]+".join(re.escape(p) for p in parts) + "/?$")
+def place(findings: list[Finding], project: str | pathlib.Path,
+          funcs: list[Function] | None = None) -> None:
+    """Fill in handler, url (route) and param of each finding, in place."""
+    funcs = functions(project) if funcs is None else funcs
+    for f in findings:
+        h = handler_at(funcs, f.file, f.line)
+        if h is None:
+            f.handler, f.url, f.param = MODULE, None, None
+            continue
+        f.handler = h.name
+        # A route without <converters> can be requested as-is by the targeted test.
+        f.url = next((r for r in h.routes if "<" not in r), h.routes[0] if h.routes else None)
+        f.param = h.param
 
 
-def route_for_url(funcs: list[Function], url: str) -> Function | None:
-    """The function whose @route matches the path of `url`."""
-    path = urlparse(url).path or "/"
-    for f in funcs:
-        if any(_route_regex(r).match(path) for r in f.routes):
-            return f
-    return None
-
+# --- identity, duplicates and priority --------------------------------------------
 
 def fingerprint(finding: Finding) -> str:
-    """Stable id for one finding, so a later scan recognises it.
-
-    pattern + file + handler function name: no line numbers, so editing code
-    above the finding does not change its identity. A finding that could not
-    be placed in the source (ZAP alert on an unknown route) falls back to
-    pattern + URL path + parameter.
-    """
-    if finding.file:
-        key = f"{finding.pattern}|{finding.file}|{finding.handler or MODULE}"
-    else:
-        key = f"{finding.pattern}|url:{urlparse(finding.url or '').path}|{finding.param or ''}"
+    """Stable id of one vulnerability: sha256 of pattern | file | handler."""
+    key = f"{finding.pattern}|{finding.file}|{finding.handler or MODULE}"
     return hashlib.sha256(key.encode()).hexdigest()
 
 
-def place(findings: list[Finding], project: str, funcs: list[Function] | None = None) -> None:
-    """Fill in handler (and, for ZAP, file) from the source code, in place."""
-    funcs = functions(project) if funcs is None else funcs
-    for f in findings:
-        if f.file and f.line:
-            h = handler_at(funcs, f.file, f.line)
-            f.handler = h.name if h else MODULE
-        elif f.url:
-            h = route_for_url(funcs, f.url)
-            if h:
-                f.file, f.handler = h.file, h.name
-
-
-def priority(severity: str, confirmed_by_both: bool) -> int:
-    """1 = fix first. Severity first, then confirmed-by-both above single-source."""
-    return SEVERITY_RANK.get(severity, 2) * 2 + (1 if confirmed_by_both else 2)
-
-
-def correlate(findings: list[Finding], project: str) -> list[dict]:
-    """Merge Semgrep+ZAP findings for the same vulnerability; set priority.
-
-    A Semgrep and a ZAP finding match when the CWE is equal AND the Semgrep line
-    is inside the function that handles the ZAP URL's path. Both then have the
-    same pattern + file + handler, so they share a fingerprint.
-    """
-    place(findings, project)
-    merged: dict[str, dict] = {}
-    # Semgrep first so a merged finding keeps Semgrep's exact file + line.
-    for f in sorted(findings, key=lambda f: f.source != "semgrep"):
+def dedupe(findings: list[Finding]) -> list[Finding]:
+    """One finding per fingerprint: the first by line is kept, and the
+    scanners that reported any of the duplicates are combined."""
+    kept: dict[str, Finding] = {}
+    for f in sorted(findings, key=lambda f: (f.file, f.line)):
         fp = fingerprint(f)
-        m = merged.get(fp)
-        if m is None:
-            merged[fp] = {
-                "fingerprint": fp, "pattern": f.pattern, "cwe": f.cwe,
-                "severity": f.severity, "file": f.file, "line": f.line,
-                "handler": f.handler, "url": f.url, "param": f.param,
-                "sources": [f.source], "message": f.message,
-            }
-            continue
-        if f.source not in m["sources"]:
-            m["sources"].append(f.source)
-        if SEVERITY_RANK.get(f.severity, 2) < SEVERITY_RANK.get(m["severity"], 2):
-            m["severity"] = f.severity
-        for key in ("line", "url", "param"):
-            if m[key] is None:
-                m[key] = getattr(f, key)
-    result = list(merged.values())
-    for m in result:
-        both = {"semgrep", "zap"} <= set(m["sources"])
-        m["sources"] = "+".join(sorted(m["sources"]))
-        m["priority"] = priority(m["severity"], both)
-    result.sort(key=lambda m: (m["priority"], m["file"] or "", m["line"] or 0))
-    return result
+        if fp not in kept:
+            kept[fp] = f
+        elif f.source not in kept[fp].source.split("+"):
+            kept[fp].source = "+".join(sorted({*kept[fp].source.split("+"), f.source}))
+    return list(kept.values())
+
+
+def priority(severity: str) -> int:
+    """Rule-based priority from the rule's severity: 1 = fix first."""
+    return SEVERITY_RANK.get(severity, 3)
+
+
+def correlate(findings: list[Finding], project: str | pathlib.Path) -> list[dict]:
+    """place() + dedupe() + priority(): the rows to store, most urgent first."""
+    place(findings, project)
+    rows = []
+    for f in dedupe(findings):
+        row = asdict(f)
+        row.update(fingerprint=fingerprint(f), sources=f.source, priority=priority(f.severity))
+        rows.append(row)
+    rows.sort(key=lambda r: (r["priority"], r["file"], r["line"]))
+    return rows

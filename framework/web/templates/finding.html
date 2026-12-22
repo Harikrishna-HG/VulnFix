@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block title %}Finding {{ finding.id }}{% endblock %}
+{% block content %}
+{% set f = finding %}
+<p class="crumbs"><a href="{{ url_for('scans') }}">Scans</a> /
+  <a href="{{ url_for('findings', scan_id=f.scan_id) }}">Scan {{ f.scan_id }}</a> / Finding {{ f.id }}</p>
+<h1>Finding {{ f.id }}: {{ f.pattern }} ({{ f.cwe }})</h1>
+
+<dl class="facts">
+  <dt>Location</dt><dd><code>{{ f.project_name }}/{{ f.file }}:{{ f.line }}</code></dd>
+  <dt>Route</dt><dd>{% if f.url %}<code>{{ f.url }}{% if f.param %}?{{ f.param }}={% endif %}</code>{% else %}-{% endif %}</dd>
+  <dt>Severity</dt><dd>{{ f.severity or "-" }} (priority {{ f.priority }})</dd>
+  <dt>ML score</dt><dd>{{ f.ml_score|score }} <span class="hint">advisory only</span></dd>
+  <dt>Status</dt><dd><span class="status s-{{ f.status }}">{{ f.status }}</span></dd>
+</dl>
+
+{% if can_propose %}
+<section class="card">
+  <h2>{% if latest_patch %}Propose a new patch{% else %}Propose a patch{% endif %}</h2>
+  <p class="hint">The {{ f.pattern }} template reads the file and proposes a fix as a diff.
+    Nothing is changed. If the code is not a shape the template knows, it declines.</p>
+  <form method="post" action="{{ url_for('propose', finding_id=f.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="primary">Propose patch</button>
+  </form>
+</section>
+{% endif %}
+
+{% if latest_patch %}
+<section class="card">
+  <h2>Patch {{ latest_patch.id }}</h2>
+  <p class="hint">Patch hash <code>{{ latest_patch.patch_hash }}</code></p>
+  <pre class="diff">{% for line in latest_patch.diff.splitlines() %}<span class="{{ line|diffclass }}">{{ line }}</span>
+  {%- endfor %}</pre>
+
+  {% if can_decide %}
+  <h3>Your decision</h3>
+  <p class="hint">Approval covers exactly this diff and the project as it is now (both are
+    hashed). If either changes before validation, the approval is voided.</p>
+  <form method="post" action="{{ url_for('decide', patch_id=latest_patch.id) }}" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Your name
+      <input type="text" name="approver" value="{{ approver }}" required>
+    </label>
+    <label>Reason <span class="hint">(required to reject)</span>
+      <textarea name="reason" rows="2"></textarea>
+    </label>
+    <div class="buttons">
+      <button type="submit" name="action" value="approve" class="primary">Approve</button>
+      <button type="submit" name="action" value="reject" class="danger">Reject</button>
+    </div>
+  </form>
+  {% endif %}
+
+  {% if latest_decision %}
+  <h3>Decision</h3>
+  <dl class="facts">
+    <dt>Decision</dt><dd><span class="status s-{{ latest_decision.decision }}">{{ latest_decision.decision }}</span></dd>
+    <dt>By</dt><dd>{{ latest_decision.approver }} at {{ latest_decision.decided_at }} (UTC)</dd>
+    <dt>Reason</dt><dd>{{ latest_decision.reason or "-" }}</dd>
+    <dt>Patch hash</dt><dd><code>{{ latest_decision.patch_hash }}</code></dd>
+    <dt>Project hash</dt><dd><code>{{ latest_decision.snapshot_hash }}</code></dd>
+  </dl>
+  {% endif %}
+
+  {% if can_validate %}
+  <h3>Validate</h3>
+  <p class="hint">Applies the approved patch to a disposable copy of the project, runs the
+    targeted attack, the regression tests and a Semgrep rescan, then deletes the copy.
+    Takes about 10-20 seconds.</p>
+  <form method="post" action="{{ url_for('validate', patch_id=latest_patch.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="primary">Validate</button>
+  </form>
+  {% endif %}
+
+  {% if latest_validation %}
+  {% set v = latest_validation %}
+  <h3>Validation results</h3>
+  <table class="results">
+    <tbody>
+      <tr><th scope="row">Targeted test (attack no longer works)</th><td class="r-{{ v.targeted_pass|check }}">{{ v.targeted_pass|check }}</td></tr>
+      <tr><th scope="row">Regression tests still pass</th><td class="r-{{ v.regression_pass|check }}">{{ v.regression_pass|check }}</td></tr>
+      <tr><th scope="row">Rescan clean</th><td class="r-{{ v.rescan_clean|check }}">{{ v.rescan_clean|check }}</td></tr>
+      <tr><th scope="row">Original project untouched</th><td class="r-{{ v.original_untouched|check }}">{{ v.original_untouched|check }}</td></tr>
+      <tr><th scope="row">Seconds</th><td>{{ v.seconds }}</td></tr>
+    </tbody>
+  </table>
+  <details>
+    <summary>Validation log</summary>
+    <pre>{{ v.log }}</pre>
+  </details>
+  {% if f.status == "validated" %}
+  <p class="hint">To fix the real project, apply <code>out/patch_{{ latest_patch.id }}.diff</code>
+    with <code>git apply</code>, then scan again: the finding will be marked resolved.</p>
+  {% endif %}
+  {% endif %}
+</section>
+{% endif %}
+
+{% if patches|length > 1 or (latest_patch and latest_patch.approvals|length > 1) %}
+<section>
+  <h2>History</h2>
+  <table>
+    <thead><tr><th scope="col">Patch</th><th scope="col">Proposed (UTC)</th><th scope="col">Decision</th>
+               <th scope="col">By</th><th scope="col">Reason</th></tr></thead>
+    <tbody>
+      {% for p in patches %}
+        {% for a in p.approvals or [None] %}
+        <tr>
+          <td>{{ p.id }}</td><td>{{ p.created_at }}</td>
+          <td>{{ a.decision if a else "awaiting decision" }}</td>
+          <td>{{ a.approver if a else "-" }}</td>
+          <td>{{ (a.reason or "-") if a else "-" }}</td>
+        </tr>
+        {% endfor %}
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+{% endblock %}

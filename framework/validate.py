@@ -1,252 +1,227 @@
-"""Validate an approved patch on a disposable copy (build-guide Step 10).
+"""Stage 7, Validate: test an approved patch on a disposable copy.
 
 The original project is never opened for writing. Every change happens in a
-temporary copy that is deleted in a finally: block.
+temporary copy that is deleted in a finally: block, whatever happens.
+
+    1. approval.check_gate(): the patch is approved and both hashes still match
+       (otherwise the approval is voided and nothing runs)
+    2. copy the project to a temp folder (shutil.copytree)
+    3. re-run the template on the copy; its diff must hash to the approved
+       patch_hash, i.e. exactly the approved patch is what gets tested
+    4. targeted test   the attack no longer works (Flask test client, probe.py)
+    5. regression      the project's own tests still pass (pytest)
+    6. rescan          Semgrep no longer reports the finding
+    7. delete the copy; confirm the original's snapshot hash is unchanged
+    8. record the results; the finding becomes "validated" only if all four
+       checks passed, otherwise "validation_failed"
 """
 from __future__ import annotations
 
-import ast
 import json
+import logging
 import os
-import pathlib
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlparse
+from pathlib import Path
 
-from framework import approval, correlate, db
+import config
+from framework import VulnFixError, approval, correlate, db
 from framework.adapters import semgrep_adapter
-from framework.normaliser import from_semgrep
-from framework.patches import TEMPLATES, make_diff, read_source
+from framework.normaliser import Finding, from_semgrep
+from framework.patches import TEMPLATES, make_diff, project_file, read_source
 
-PROBE = pathlib.Path(__file__).with_name("probe.py")
-TIMEOUT = 300  # seconds per test step
+log = logging.getLogger(__name__)
+
+PROBE = Path(__file__).with_name("probe.py")
 CHECKS = ("targeted_pass", "regression_pass", "rescan_clean", "original_untouched")
 
 
+class _Log(list):
+    """Validation log: each line is kept (to store with the results) and logged."""
+
+    def __call__(self, message: str) -> None:
+        self.append(message)
+        log.info(message)
+
+
 def validate(patch_id: int) -> dict:
-    """Apply an approved patch to a throwaway copy and test it.
+    """Validate an approved patch on a disposable copy and record the results.
 
-      1. Check the approval (both hashes still match).
-      2. shutil.copytree the project to a temp folder.
-      3. Re-run the template on the copy; confirm the diff's patch_hash matches.
-      4. Targeted test: the attack no longer works.
-      5. Regression tests: the project's own tests still pass.
-      6. Rescan: Semgrep no longer reports the finding.
-      7. Record results + time; delete the copy in finally:.
-      8. Recompute the original's snapshot_hash and store original_untouched.
-
-    The finding becomes "validated" only if every check passes; a check that
-    could not run (None) counts as not passed.
+    Returns a dict with the four checks (1 pass, 0 fail, None not run), the
+    seconds taken, the new finding status and the log lines. Raises
+    VulnFixError if the approval gate refuses.
     """
-    con = db.connect()
-    try:
-        ctx = db.patch_context(con, patch_id)
-        if ctx is None:
-            raise SystemExit(f"no patch {patch_id}")
-        appr = db.latest_approval(con, patch_id)
-        if appr is None or appr["decision"] != "approved":
-            raise SystemExit(f"patch {patch_id} is not approved; refusing to validate")
-        if ctx["status"] != "approved":
-            raise SystemExit(f"finding {ctx['id']} is '{ctx['status']}'; only an approved, "
-                             "not yet validated patch can be validated")
-        if appr["patch_hash"] != ctx["patch_hash"]:
-            raise SystemExit(f"approval of patch {patch_id} is for a different diff; refusing")
-        approval.check_current(ctx, appr["snapshot_hash"], "approval")
+    ctx, appr = approval.check_gate(patch_id)
+    started = time.monotonic()
+    lines = _Log()
+    lines(f"validating patch {patch_id} for finding {ctx['id']} "
+          f"({ctx['pattern']}, {ctx['file']}:{ctx['line']})")
 
-        started = time.monotonic()
-        result, log = _on_copy(ctx, appr)
-        result["original_untouched"] = int(
-            approval.snapshot_hash(ctx["project_path"]) == appr["snapshot_hash"])
-        log.append("original project unchanged" if result["original_untouched"]
-                   else "WARNING: the original project changed during validation")
-        seconds = round(time.monotonic() - started, 2)
-        status = "validated" if all(result[k] for k in CHECKS) else "validation_failed"
+    result = _on_copy(ctx, appr, lines)
+    result["original_untouched"] = int(
+        approval.snapshot_hash(ctx["project_path"]) == appr["snapshot_hash"])
+    lines("original project unchanged" if result["original_untouched"]
+          else "WARNING: the original project changed during validation")
+    seconds = round(time.monotonic() - started, 2)
+    status = "validated" if all(result[k] == 1 for k in CHECKS) else "validation_failed"
+    lines(f"result: {status} in {seconds}s")
 
-        con.execute(
-            "INSERT INTO validations (approval_id, targeted_pass, regression_pass,"
-            " rescan_clean, seconds, original_untouched, log) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (appr["id"], result["targeted_pass"], result["regression_pass"],
-             result["rescan_clean"], seconds, result["original_untouched"], "\n".join(log)),
-        )
+    with db.transaction() as con:
+        validation_id = db.add_validation(
+            con, appr["id"], result["targeted_pass"], result["regression_pass"],
+            result["rescan_clean"], seconds, result["original_untouched"], "\n".join(lines))
         db.set_status(con, ctx["id"], status)
-        con.commit()
-    finally:
-        con.close()
-    return {"patch": patch_id, "finding": ctx["id"], "status": status,
-            **result, "seconds": seconds, "log": log}
+    return {"patch_id": patch_id, "finding_id": ctx["id"], "validation_id": validation_id,
+            "status": status, **result, "seconds": seconds, "log": list(lines)}
 
 
-def _on_copy(ctx, appr) -> tuple[dict, list[str]]:
+def _on_copy(ctx, appr, lines: _Log) -> dict:
+    """Steps 2-6 in a temp folder that is always deleted afterwards."""
     result = {"targeted_pass": None, "regression_pass": None, "rescan_clean": None}
-    log: list[str] = []
-    project = pathlib.Path(ctx["project_path"])
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="vulnfix-validate-"))
+    project = Path(ctx["project_path"])
+    tmp = Path(tempfile.mkdtemp(prefix="vulnfix-validate-"))
     try:
-        # 2. disposable copy, same folder name so package imports still work
+        # 2. Same folder name as the original, so package imports still work.
         copy = tmp / project.name
-        shutil.copytree(project, copy, ignore=shutil.ignore_patterns(*approval.SKIP))
-        log.append(f"copied project to {copy}")
+        shutil.copytree(project, copy, ignore=approval.copy_ignore)
+        lines(f"copied project to {copy}")
 
-        # 3. reproduce exactly the approved patch on the copy
-        target = copy / ctx["file"]
+        # 3. Reproduce exactly the approved patch on the copy. The target must
+        #    lie inside the copy: a path such as "../x.py" or an absolute one
+        #    would otherwise point back at the original project.
+        try:
+            target = project_file(copy, ctx["file"])
+        except VulnFixError as exc:
+            lines(f"{exc}; nothing tested")
+            return {k: 0 for k in result}
         old = read_source(target)
         new = TEMPLATES[ctx["pattern"]](old, ctx["line"])
         if new is None or approval.patch_hash(make_diff(old, new, ctx["file"])) != appr["patch_hash"]:
-            log.append("the template did not reproduce the approved patch on the copy; nothing tested")
-            return {k: 0 for k in result}, log
-        _write(target, new)
-        log.append(f"applied approved patch {appr['patch_hash'][:12]} to {ctx['file']}")
+            lines("the template did not reproduce the approved patch on the copy; nothing tested")
+            return {k: 0 for k in result}
+        with open(target, "w", encoding="utf-8", newline="") as f:
+            f.write(new)
+        lines(f"applied approved patch {appr['patch_hash'][:12]} to {ctx['file']} (copy only)")
 
-        result["targeted_pass"] = _targeted(ctx, copy, target, tmp, log)
-        result["regression_pass"] = _regression(copy, tmp, log)
-        result["rescan_clean"] = _rescan(ctx, copy, tmp, log)
-        return result, log
+        result["targeted_pass"] = _targeted(ctx, copy, target, tmp, lines)
+        result["regression_pass"] = _regression(copy, tmp, lines)
+        result["rescan_clean"] = _rescan(ctx, copy, tmp, lines)
+        return result
     finally:
-        _remove(tmp, log)
+        _remove(tmp, lines)
 
 
-# --- 4. targeted test ---------------------------------------------------------
+# --- 4. targeted test -------------------------------------------------------------
 
-def _is_request_args(node) -> bool:
-    return (isinstance(node, ast.Attribute) and node.attr == "args"
-            and isinstance(node.value, ast.Name) and node.value.id == "request")
-
-
-def _query_param(func_node) -> str | None:
-    """First request.args.get("x") / request.args["x"] in a handler."""
-    for n in ast.walk(func_node):
-        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                and n.func.attr == "get" and _is_request_args(n.func.value)
-                and n.args and isinstance(n.args[0], ast.Constant)
-                and isinstance(n.args[0].value, str)):
-            return n.args[0].value
-        if (isinstance(n, ast.Subscript) and _is_request_args(n.value)
-                and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)):
-            return n.slice.value
-    return None
+def _attack_surface(ctx, copy: Path) -> tuple[str | None, str | None]:
+    """Route and query parameter to attack: stored at scan time, or read from
+    the handler around the finding (scans made by older versions)."""
+    if ctx["url"] or ctx["param"]:
+        return ctx["url"], ctx["param"]
+    probe = Finding("semgrep", ctx["pattern"], ctx["cwe"], "", ctx["file"], ctx["line"])
+    correlate.place([probe], copy)
+    return probe.url, probe.param
 
 
-def _attack_surface(ctx, copy: pathlib.Path) -> tuple[str | None, str | None]:
-    """Route and query parameter to attack: from ZAP if it saw them, else from
-    the handler's @route decorator and its request.args lookups."""
-    route = urlparse(ctx["url"]).path if ctx["url"] else None
-    param = ctx["param"]
-    funcs = correlate.functions(str(copy))
-    h = correlate.handler_at(funcs, ctx["file"], ctx["line"]) if ctx["line"] else None
-    if h is None:
-        return route, param
-    if route is None:
-        route = next((r for r in h.routes if "<" not in r), None)
-    if param is None:
-        tree = ast.parse(read_source(copy / h.file))
-        node = next((n for n in ast.walk(tree)
-                     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                     and n.name == h.name and n.lineno == h.start), None)
-        param = _query_param(node) if node else None
-    return route, param
-
-
-def _targeted(ctx, copy, target, tmp, log) -> int | None:
-    # The finding's line refers to the original file; the route/param lookup
-    # uses the unpatched source, which has the same handlers.
+def _targeted(ctx, copy: Path, target: Path, tmp: Path, lines: _Log) -> int | None:
     route, param = _attack_surface(ctx, copy)
     if ctx["pattern"] in ("sqli", "xss"):
-        log.append(f"targeted test: {ctx['pattern']} payloads against {route}?{param}=")
-    work = tmp / "work"
+        lines(f"targeted test: {ctx['pattern']} payloads against {route}?{param}=")
+    else:
+        lines("targeted test: run the app's __main__ block and read app.run()'s debug flag")
+    work = tmp / "work"            # files the app creates (lab.db) land here
     work.mkdir()
     probe = tmp / "vulnfix_probe.py"
     shutil.copy(PROBE, probe)
     proc = _run([sys.executable, str(probe), ctx["pattern"], str(target),
-                 route or "", param or ""], work, log)
+                 route or "", param or ""], work, lines)
     if proc is None:
         return None
     try:
         out = json.loads(proc.stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError):
-        log.append(f"targeted test: probe gave no result\n{_tail(proc.stdout + proc.stderr)}")
+        lines(f"targeted test: the probe gave no result\n{_tail(proc.stdout + proc.stderr)}")
         return None
-    log.append(f"targeted test: {'PASS' if out['pass'] else 'FAIL' if out['pass'] is False else 'NOT RUN'}"
-               f" -- {out['detail']}")
+    verdict = {True: "PASS", False: "FAIL"}.get(out["pass"], "NOT RUN")
+    lines(f"targeted test: {verdict} -- {out['detail']}")
     return None if out["pass"] is None else int(out["pass"])
 
 
-# --- 5. regression tests ------------------------------------------------------
+# --- 5. regression tests ----------------------------------------------------------
 
-def _regression(copy, tmp, log) -> int | None:
-    # A pytest.ini in the temp folder makes it pytest's rootdir, so no config
-    # from outside the copy applies, and the copy (not the original) is what
-    # `from <project> import ...` finds.
+def _regression(copy: Path, tmp: Path, lines: _Log) -> int | None:
+    # A pytest.ini in the temp folder makes it pytest's rootdir: no settings
+    # from outside apply, and `import <project>` finds the copy, not the original.
     (tmp / "pytest.ini").write_text(
         "[pytest]\naddopts = -p no:cacheprovider --import-mode=importlib\npythonpath = .\n",
         encoding="utf-8")
-    proc = _run([sys.executable, "-m", "pytest", "-q", str(copy)], tmp, log)
+    proc = _run([sys.executable, "-m", "pytest", "-q", str(copy)], tmp, lines)
     if proc is None:
         return 0
     if proc.returncode == 5:
-        log.append("regression tests: none found")
+        lines("regression tests: none found, so the patch cannot be shown to be safe")
         return None
     summary = (proc.stdout.strip().splitlines() or ["(no output)"])[-1]
-    log.append(f"regression tests: {'PASS' if proc.returncode == 0 else 'FAIL'} -- {summary}")
+    lines(f"regression tests: {'PASS' if proc.returncode == 0 else 'FAIL'} -- {summary}")
     if proc.returncode != 0:
-        log.append(_tail(proc.stdout + proc.stderr))
+        lines(_tail(proc.stdout + proc.stderr))
     return int(proc.returncode == 0)
 
 
-# --- 6. rescan ----------------------------------------------------------------
+# --- 6. rescan ----------------------------------------------------------------------
 
-def _rescan(ctx, copy, tmp, log) -> int | None:
+def _rescan(ctx, copy: Path, tmp: Path, lines: _Log) -> int | None:
     try:
-        data = semgrep_adapter.run(str(copy), out=str(tmp / "rescan" / "semgrep.json"))
-    except SystemExit as exc:
-        log.append(f"rescan: could not run Semgrep -- {exc}")
+        data = semgrep_adapter.run(copy, out=tmp / "rescan" / "semgrep.json")
+    except Exception as exc:                       # missing Semgrep, timeout, ...
+        lines(f"rescan: could not run Semgrep -- {exc}")
         return None
     found = from_semgrep(data, project=str(copy))
-    correlate.place(found, str(copy))
+    correlate.place(found, copy)
     still = [f for f in found if correlate.fingerprint(f) == ctx["fingerprint"]]
     if still:
-        log.append(f"rescan: FAIL -- Semgrep still reports {ctx['pattern']} at "
-                   + ", ".join(f"{f.file}:{f.line}" for f in still))
+        lines(f"rescan: FAIL -- Semgrep still reports {ctx['pattern']} at "
+              + ", ".join(f"{f.file}:{f.line}" for f in still))
         return 0
-    log.append(f"rescan: PASS -- Semgrep no longer reports {ctx['pattern']} in "
-               f"{ctx['file']} (same handler)")
+    lines(f"rescan: PASS -- Semgrep no longer reports {ctx['pattern']} in "
+          f"{ctx['file']} ({ctx['url'] or 'module level'})")
     return 1
 
 
-# --- helpers ------------------------------------------------------------------
+# --- helpers ----------------------------------------------------------------------
 
-def _write(path: pathlib.Path, text: str) -> None:
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
-
-
-def _run(cmd, cwd, log) -> subprocess.CompletedProcess | None:
+def _run(cmd: list[str], cwd: Path, lines: _Log) -> subprocess.CompletedProcess | None:
+    """Run a test step in a fresh Python process, with a time limit."""
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "FLASK_DEBUG")}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     try:
         return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=TIMEOUT)
+                              encoding="utf-8", errors="replace",
+                              timeout=config.VALIDATION_TIMEOUT)
     except subprocess.TimeoutExpired:
-        log.append(f"timed out after {TIMEOUT}s: {' '.join(cmd)}")
+        lines(f"timed out after {config.VALIDATION_TIMEOUT}s: {' '.join(cmd)}")
         return None
 
 
-def _tail(text: str, lines: int = 15) -> str:
-    return "\n".join(text.strip().splitlines()[-lines:])
+def _tail(text: str, count: int = 15) -> str:
+    return "\n".join(text.strip().splitlines()[-count:])
 
 
-def _remove(tmp: pathlib.Path, log: list[str]) -> None:
-    def onexc(func, path, _exc):           # Windows: clear read-only, retry
+def _remove(tmp: Path, lines: _Log) -> None:
+    """Delete the temp folder; on Windows, clear read-only flags and retry."""
+    def retry(func, path, _exc):
+        """rmtree error handler: make the path writable, try again."""
         os.chmod(path, stat.S_IWRITE)
         func(path)
     try:
         if sys.version_info >= (3, 12):
-            shutil.rmtree(tmp, onexc=onexc)
+            shutil.rmtree(tmp, onexc=retry)
         else:
-            shutil.rmtree(tmp, onerror=onexc)
-        log.append("disposable copy deleted")
+            shutil.rmtree(tmp, onerror=retry)
+        lines("disposable copy deleted")
     except OSError as exc:
-        log.append(f"WARNING: could not delete {tmp}: {exc}")
+        lines(f"WARNING: could not delete {tmp}: {exc}")

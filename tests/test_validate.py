@@ -1,30 +1,34 @@
-"""Tests for validation on a disposable copy (build-guide Step 10).
+"""Tests for validation on a disposable copy.
 
 The targeted checks are only worth something if they FAIL on the vulnerable
-app, so each one is run against both versions.
+app, so each one is run against both versions. Then: a correct patch is
+validated, a broken patch is not, and the copy is always deleted.
 """
 import json
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from framework import approval, validate
+from framework import approval, pipeline, validate
 from framework.patches import TEMPLATES, read_source
-from tests.conftest import LAB_LINES, answers, status
+from tests.conftest import LAB_LINES, needs_semgrep, rows, status
 
 ATTACKS = {"sqli": ("/user", "name"), "xss": ("/hello", "name"), "debug": ("", "")}
+VULNERABLE_QUERY = "f\"SELECT id, name FROM users WHERE name = '{name}'\""
 
 
 def probe(tmp_path, lab, pattern):
+    """Run probe.py against the lab copy the way validate.py does."""
     work = tmp_path / "work"
     work.mkdir(exist_ok=True)
     shutil.copy(validate.PROBE, tmp_path / "vulnfix_probe.py")
     route, param = ATTACKS[pattern]
     out = subprocess.run(
-        [sys.executable, str(tmp_path / "vulnfix_probe.py"), pattern, str(lab / "app.py"), route, param],
-        cwd=work, capture_output=True, text=True, timeout=60)
+        [sys.executable, str(tmp_path / "vulnfix_probe.py"), pattern, str(lab / "app.py"),
+         route, param], cwd=work, capture_output=True, text=True, timeout=60)
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 
@@ -40,25 +44,85 @@ def test_attack_fails_on_the_patched_app(tmp_path, lab, pattern):
     assert probe(tmp_path, lab, pattern)["pass"] is True
 
 
-def test_attack_surface_comes_from_the_handler(seed, lab):
+def copy_folder(result) -> Path:
+    """The temp folder validation used, from its log."""
+    line = next(x for x in result["log"] if x.startswith("copied project to "))
+    return Path(line.removeprefix("copied project to ")).parent
+
+
+@needs_semgrep
+def test_correct_patch_is_validated(seed, lab):
+    finding, patch = seed("sqli")
+    approval.approve(patch, "Tester", "parameterised query")
+    before = read_source(lab / "app.py")
+    r = validate.validate(patch)
+    assert r["status"] == "validated" == status(finding)
+    assert (r["targeted_pass"], r["regression_pass"], r["rescan_clean"],
+            r["original_untouched"]) == (1, 1, 1, 1)
+    assert read_source(lab / "app.py") == before             # the original never changes
+    assert not copy_folder(r).exists()                       # the copy is gone
+    (v,) = rows("validations")
+    assert v["targeted_pass"] == 1 and v["seconds"] > 0 and "rescan: PASS" in v["log"]
+
+
+def test_patch_that_does_not_fix_fails_validation(lab, store, seed, monkeypatch):
+    # A "fix" that changes the file but leaves the injection in place.
+    monkeypatch.setitem(TEMPLATES, "sqli", lambda src, line: src + "# reviewed\n")
+    finding, patch = seed("sqli")
+    approval.approve(patch, "Tester")
+    r = validate.validate(patch)
+    assert r["status"] == "validation_failed" == status(finding)
+    assert r["targeted_pass"] == 0                           # the attack still works
+    assert r["regression_pass"] == 1 and r["original_untouched"] == 1
+    if r["rescan_clean"] is not None:                        # Semgrep installed
+        assert r["rescan_clean"] == 0
+    assert not copy_folder(r).exists()
+    assert pipeline.propose(finding)["patch_id"] != patch    # may be proposed again
+
+
+def test_patch_that_breaks_the_app_fails_the_regression_tests(lab, store, seed, monkeypatch):
+    # Stops the injection by never returning any user: the regression tests catch it.
+    def breaks_app(src, line):
+        return src.replace(VULNERABLE_QUERY, '"SELECT id, name FROM users WHERE 0"')
+    monkeypatch.setitem(TEMPLATES, "sqli", breaks_app)
+    finding, patch = seed("sqli")
+    approval.approve(patch, "Tester")
+    r = validate.validate(patch)
+    assert r["targeted_pass"] == 1 and r["regression_pass"] == 0
+    assert r["status"] == "validation_failed" == status(finding)
+
+
+def test_template_must_reproduce_the_approved_patch(lab, store, seed, monkeypatch):
+    finding, patch = seed("debug")
+    approval.approve(patch, "Tester")
+    monkeypatch.setitem(TEMPLATES, "debug", lambda src, line: src.replace("debug=True", "debug=0"))
+    r = validate.validate(patch)
+    assert (r["targeted_pass"], r["regression_pass"], r["rescan_clean"]) == (0, 0, 0)
+    assert "did not reproduce the approved patch" in "\n".join(r["log"])
+    assert r["status"] == "validation_failed"
+
+
+def test_copy_is_deleted_even_when_a_step_crashes(seed, monkeypatch):
+    finding, patch = seed("xss")
+    approval.approve(patch, "Tester")
+    made = []
+    real_mkdtemp = validate.tempfile.mkdtemp
+    monkeypatch.setattr(validate.tempfile, "mkdtemp",
+                        lambda **kw: made.append(real_mkdtemp(**kw)) or made[-1])
+
+    def crash(*args):
+        raise RuntimeError("probe exploded")
+    monkeypatch.setattr(validate, "_targeted", crash)
+    with pytest.raises(RuntimeError):
+        validate.validate(patch)
+    assert made and not Path(made[0]).exists()
+    assert status(finding) == "approved" and rows("validations") == []
+
+
+def test_attack_surface_is_read_from_the_code_when_not_stored(seed, lab):
     from framework import db
     finding, _ = seed("sqli")
-    con = db.connect()
-    ctx = db.finding_context(con, finding)
-    con.close()
+    with db.transaction() as con:
+        con.execute("UPDATE findings SET url = NULL, param = NULL WHERE id = ?", (finding,))
+        ctx = db.finding_context(con, finding)
     assert validate._attack_surface(ctx, lab) == ("/user", "name")
-
-
-def test_failed_check_marks_validation_failed_and_allows_a_new_proposal(seed, lab, monkeypatch):
-    finding, patch = seed("debug")
-    approval.approve(patch, "Tester", ask=answers("y", ""))
-    monkeypatch.setattr(validate, "_targeted", lambda *a: 0)
-    monkeypatch.setattr(validate, "_rescan", lambda *a: 1)     # keep this test Semgrep-free
-    before = read_source(lab / "app.py")
-    result = validate.validate(patch)
-    assert result["status"] == "validation_failed" and status(finding) == "validation_failed"
-    assert result["regression_pass"] == 1 and result["original_untouched"] == 1
-    assert read_source(lab / "app.py") == before
-    assert "disposable copy deleted" in result["log"]
-    with pytest.raises(SystemExit, match="only an approved"):
-        validate.validate(patch)

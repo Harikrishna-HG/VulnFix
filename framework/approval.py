@@ -1,104 +1,188 @@
-"""Hashes and the approval gate (build-guide Step 9).
+"""Stage 6, Approve: the developer's decision, bound to one exact patch.
 
-An approval is valid only for one exact patch on one exact version of the
-project. Two SHA-256 hashes enforce that.
+An approval covers one exact diff on one exact version of the project. Two
+SHA-256 hashes are stored with every decision:
+
+    patch_hash     hash of the unified diff the developer read
+    snapshot_hash  hash of every source file of the project at that moment
+
+check_gate() runs before validation, the only step that applies a patch. It
+recomputes both hashes, and if either differs from the approved one it VOIDS
+the approval: a "voided" decision is recorded, the finding's status becomes
+"voided", and a new patch must be proposed and reviewed. A rejected patch can
+never pass the gate.
 """
+from __future__ import annotations
+
 import datetime
 import hashlib
-import pathlib
+import logging
+import os
+from pathlib import Path
 
-from framework import db
+import config
+from framework import VulnFixError, db
 
-SKIP = {".git", ".venv", "__pycache__", "out", "data", "models", ".pytest_cache"}
+log = logging.getLogger(__name__)
 
+SYSTEM = "vulnfix"            # recorded as the "approver" of an automatic void
+DECISIONS = {"approve": "approved", "approved": "approved",
+             "reject": "rejected", "rejected": "rejected"}
+
+
+# --- hashes ------------------------------------------------------------------------
 
 def patch_hash(diff_text: str) -> str:
-    return hashlib.sha256(diff_text.encode()).hexdigest()
+    """SHA-256 of a unified diff."""
+    return hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
 
 
-def snapshot_hash(project: str) -> str:
-    """Hash of every file under `project`, excluding runtime/noise folders.
+def is_runtime(name: str, is_dir: bool) -> bool:
+    """True for runtime output (caches, databases, ...) rather than source."""
+    if is_dir:
+        return name in config.SNAPSHOT_SKIP_DIRS
+    return Path(name).suffix.lower() in config.SNAPSHOT_SKIP_SUFFIXES
 
-    Each file contributes its relative path (forward slashes, so the hash is
-    the same on Windows and Linux), a separator, and the hash of its bytes --
-    so no two different trees can produce the same input.
+
+def source_files(project: str | os.PathLike) -> list[tuple[str, Path]]:
+    """(relative posix path, path) of every source file, sorted by path."""
+    root = Path(project)
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not is_runtime(d, is_dir=True)]
+        for name in filenames:
+            if not is_runtime(name, is_dir=False):
+                path = Path(dirpath) / name
+                files.append((path.relative_to(root).as_posix(), path))
+    return sorted(files)
+
+
+def snapshot_hash(project: str | os.PathLike) -> str:
+    """SHA-256 of the whole project's source.
+
+    Each file adds its relative path (forward slashes, so the hash is the same
+    on Windows and Linux), a separator and the hash of its bytes: adding,
+    removing, renaming or editing any file changes the result. Runtime output
+    (.git, .venv, __pycache__, out, data, models, *.db, ...) is left out, see
+    config.SNAPSHOT_SKIP_DIRS and SNAPSHOT_SKIP_SUFFIXES.
     """
     h = hashlib.sha256()
-    root = pathlib.Path(project)
-    for p in sorted(root.rglob("*")):
-        rel = p.relative_to(root)
-        if p.is_file() and not SKIP & set(rel.parts):
-            h.update(rel.as_posix().encode() + b"\0")
-            h.update(hashlib.sha256(p.read_bytes()).digest())
+    for rel, path in source_files(project):
+        h.update(rel.encode("utf-8") + b"\0")
+        h.update(hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest()
 
 
+def copy_ignore(dirpath: str, names: list[str]) -> list[str]:
+    """shutil.copytree `ignore` callback: leave out exactly what the snapshot
+    hash leaves out, so the copy holds what the approval covers."""
+    return [n for n in names if is_runtime(n, os.path.isdir(os.path.join(dirpath, n)))]
+
+
 def now() -> str:
+    """The current UTC time, ISO 8601, to the second."""
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
 
-def check_current(ctx, expected_snapshot: str, what: str) -> None:
-    """Refuse unless the stored diff and the project are exactly as expected."""
-    if patch_hash(ctx["diff"]) != ctx["patch_hash"]:
-        raise SystemExit(f"patch {ctx['patch_id']}: stored diff no longer matches its hash; refusing")
-    if snapshot_hash(ctx["project_path"]) != expected_snapshot:
-        raise SystemExit(f"project {ctx['project_path']} has changed since the {what}; "
-                         "rescan and propose again")
+def _project_dir(ctx) -> str:
+    if not Path(ctx["project_path"]).is_dir():
+        raise VulnFixError(f"project folder not found: {ctx['project_path']}")
+    return ctx["project_path"]
 
 
-def _ask_yes_no(ask) -> bool:
-    while True:
-        answer = ask("Approve this exact patch? [y/n]: ").strip().lower()
-        if answer in ("y", "yes"):
-            return True
-        if answer in ("n", "no"):
-            return False
-        print("please answer y or n")
+# --- decisions -----------------------------------------------------------------------
 
+def decide(patch_id: int, approver: str, decision: str, reason: str = "") -> dict:
+    """Record the developer's decision on one exact patch, with both hashes.
 
-def approve(patch_id: int, approver: str, ask=None) -> str:
-    """Print the diff, ask yes/no + reason, store the decision with BOTH hashes.
-
-    Returns "approved" or "rejected". A rejected patch never reaches
-    validation: validate() requires an "approved" decision whose hashes still
-    match. `ask` is input() by default; tests pass a stub.
+    `decision` is "approve" or "reject"; rejecting requires a reason. Refused
+    (VulnFixError) if the patch already has a decision, its finding is not
+    awaiting one, the stored diff no longer matches its hash, or the project
+    changed since the scan the patch was made from.
     """
-    ask = ask or input
-    if not approver.strip():
-        raise SystemExit("--approver is required")
-    con = db.connect()
-    try:
+    approver, reason = (approver or "").strip(), (reason or "").strip()
+    outcome = DECISIONS.get((decision or "").strip().lower())
+    if outcome is None:
+        raise VulnFixError("the decision must be 'approve' or 'reject'")
+    if not approver:
+        raise VulnFixError("an approver name is required")
+    if outcome == "rejected" and not reason:
+        raise VulnFixError("a reason is required to reject a patch")
+
+    with db.transaction() as con:
         ctx = db.patch_context(con, patch_id)
         if ctx is None:
-            raise SystemExit(f"no patch {patch_id}")
+            raise VulnFixError(f"no patch {patch_id}")
         if db.latest_approval(con, patch_id) is not None:
-            raise SystemExit(f"patch {patch_id} already has a decision; propose a new patch to change it")
+            raise VulnFixError(f"patch {patch_id} already has a decision; "
+                               "propose a new patch to decide again")
         if ctx["status"] != "patch_proposed":
-            raise SystemExit(f"finding {ctx['id']} is '{ctx['status']}', not 'patch_proposed'")
-        check_current(ctx, ctx["scan_snapshot"], f"scan it was proposed from (scan {ctx['scan_id']})")
+            raise VulnFixError(f"finding {ctx['id']} is '{ctx['status']}', not 'patch_proposed'")
+        if patch_hash(ctx["diff"]) != ctx["patch_hash"]:
+            raise VulnFixError(f"patch {patch_id}: the stored diff no longer matches its hash; "
+                               "refusing to record a decision on it")
+        snapshot = snapshot_hash(_project_dir(ctx))
+        if snapshot != ctx["scan_snapshot"]:
+            raise VulnFixError(f"the project changed since scan {ctx['scan_id']}; "
+                               "rescan and propose the patch again")
+        approval_id = db.add_approval(con, patch_id, outcome, ctx["patch_hash"], snapshot,
+                                      approver, now(), reason)
+        db.set_status(con, ctx["id"], outcome)
 
-        snap = snapshot_hash(ctx["project_path"])
-        print(f"Patch {patch_id} for finding {ctx['id']} "
-              f"({ctx['pattern']}, {ctx['cwe']}) in {ctx['project_name']}/{ctx['file']}")
-        print(f"patch hash    {ctx['patch_hash']}")
-        print(f"snapshot hash {snap}")
-        print()
-        print(ctx["diff"])
-        try:
-            approved = _ask_yes_no(ask)
-            reason = ask("Reason: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            raise SystemExit("\nno decision recorded") from None
-        decision = "approved" if approved else "rejected"
+    log.info("patch %d %s by %s (patch %s, project %s)", patch_id, outcome, approver,
+             ctx["patch_hash"][:12], snapshot[:12])
+    return {"approval_id": approval_id, "patch_id": patch_id, "finding_id": ctx["id"],
+            "decision": outcome, "approver": approver, "reason": reason,
+            "patch_hash": ctx["patch_hash"], "snapshot_hash": snapshot}
 
-        con.execute(
-            "INSERT INTO approvals (patch_id, decision, patch_hash, snapshot_hash,"
-            " approver, decided_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (patch_id, decision, ctx["patch_hash"], snap, approver, now(), reason),
-        )
-        db.set_status(con, ctx["id"], decision)
-        con.commit()
-    finally:
-        con.close()
-    print(f"patch {patch_id} {decision} by {approver}")
-    return decision
+
+def approve(patch_id: int, approver: str, reason: str = "") -> dict:
+    """Approve one exact patch. See decide()."""
+    return decide(patch_id, approver, "approve", reason)
+
+
+def reject(patch_id: int, approver: str, reason: str) -> dict:
+    """Reject one exact patch; a reason is required. It can never be validated."""
+    return decide(patch_id, approver, "reject", reason)
+
+
+# --- the gate in front of validation ---------------------------------------------
+
+def check_gate(patch_id: int):
+    """Allow validation only for an approved patch whose hashes still match.
+
+    Returns (patch context row, approval row). Raises VulnFixError when the
+    patch is not approved (e.g. rejected) or its finding is past "approved".
+    If the stored diff or the project differs from what was approved, the
+    approval is voided first (recorded in the database), then refused.
+    """
+    problems: list[str] = []
+    with db.transaction() as con:
+        ctx = db.patch_context(con, patch_id)
+        if ctx is None:
+            raise VulnFixError(f"no patch {patch_id}")
+        appr = db.latest_approval(con, patch_id)
+        if appr is None or appr["decision"] != "approved":
+            state = appr["decision"] if appr else "awaiting a decision"
+            raise VulnFixError(f"patch {patch_id} is not approved ({state}); refusing to validate")
+        if ctx["status"] != "approved":
+            raise VulnFixError(f"finding {ctx['id']} is '{ctx['status']}'; only an approved patch "
+                               "that has not been validated yet can be validated")
+
+        current_patch = patch_hash(ctx["diff"])
+        current_snapshot = snapshot_hash(_project_dir(ctx))
+        if current_patch != appr["patch_hash"]:
+            problems.append("the patch changed after it was approved")
+        if current_snapshot != appr["snapshot_hash"]:
+            problems.append("the project changed after the patch was approved")
+        if problems:
+            db.add_approval(con, patch_id, "voided", current_patch, current_snapshot,
+                            SYSTEM, now(), "; ".join(problems))
+            db.set_status(con, ctx["id"], "voided")
+
+    if problems:   # raised after the void is committed, so the record stays
+        log.warning("approval of patch %d voided: %s", patch_id, "; ".join(problems))
+        raise VulnFixError(f"approval of patch {patch_id} voided: {'; '.join(problems)}. "
+                           "Propose a new patch (rescan first if the project changed) "
+                           "and review it again.")
+    return ctx, appr

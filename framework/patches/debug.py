@@ -1,8 +1,6 @@
-"""Template fix for the debug pattern (build-guide Step 8).
+"""Template fix for Flask debug mode (CWE-489).
 
-A template takes a file's text and a line number and returns the fixed text,
-or None when the code does not have the exact shape it knows. Declining is a
-feature: a template must never guess.
+See framework/patches/__init__.py for the contract every template keeps.
 
 Shape fixed:
     app.run(..., debug=True, ...)  ->  app.run(..., debug=False, ...)

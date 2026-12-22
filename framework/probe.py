@@ -1,9 +1,18 @@
-"""Targeted attack checks for validation (build-guide Step 10, item 4).
+"""Targeted attack checks, run by validate.py against the PATCHED COPY.
 
 validate.py copies this file into the temporary folder and runs it in a fresh
 Python process, so the patched copy -- not the original -- is what gets
-imported. It prints one JSON line: {"pass": true|false|null, "detail": "..."}.
+imported. Each check uses the Flask test client (no server, no network).
+It prints one JSON line: {"pass": true|false|null, "detail": "..."}.
 pass = true means the attack no longer works; null means it could not be run.
+
+    sqli   a lone quote must not break the query, and ' OR '1'='1 must not
+           change the result compared with a value that matches nothing
+    xss    a <script> payload must not come back unescaped
+    debug  the app's __main__ block is run with Flask.run stubbed out; the
+           debug flag it passes must be false
+
+This file is standalone on purpose: it must not import the framework.
 
     python probe.py <pattern> <app_file> [route] [param]
 """
@@ -19,6 +28,7 @@ XSS_PAYLOAD = "<script>alert('vulnfix')</script>"
 
 
 def load_flask_app(app_file: pathlib.Path):
+    """Import `app_file` and return the one Flask app it defines."""
     from flask import Flask
     sys.path.insert(0, str(app_file.parent))
     spec = importlib.util.spec_from_file_location("vulnfix_target", app_file)
@@ -37,7 +47,7 @@ def seed_database(project: pathlib.Path) -> None:
         runpy.run_path(str(init), run_name="__main__")
 
 
-def get(client, route: str, param: str, value: str):
+def get(client, route: str, param: str, value: str) -> tuple[int, str]:
     """(status, body) for GET route?param=value; an exception counts as 500."""
     try:
         resp = client.get(route, query_string={param: value})
@@ -46,7 +56,8 @@ def get(client, route: str, param: str, value: str):
         return 500, f"{type(exc).__name__}: {exc}"
 
 
-def check_sqli(app_file, route, param):
+def check_sqli(app_file: pathlib.Path, route: str, param: str) -> tuple[bool, str]:
+    """SQL injection payloads must behave exactly like a harmless value."""
     seed_database(app_file.parent)
     client = load_flask_app(app_file).test_client()
     base = get(client, route, param, NO_MATCH)
@@ -59,7 +70,8 @@ def check_sqli(app_file, route, param):
     return True, f"quote and tautology payloads in {param} behave like a normal value"
 
 
-def check_xss(app_file, route, param):
+def check_xss(app_file: pathlib.Path, route: str, param: str) -> tuple[bool, str]:
+    """A <script> payload must not be reflected unescaped."""
     client = load_flask_app(app_file).test_client()
     resp = client.get(route, query_string={param: XSS_PAYLOAD})
     body = resp.get_data(as_text=True)
@@ -68,12 +80,13 @@ def check_xss(app_file, route, param):
     return True, f"{XSS_PAYLOAD} is not reflected unescaped (HTTP {resp.status_code})"
 
 
-def check_debug(app_file, route, param):
+def check_debug(app_file: pathlib.Path, route: str, param: str) -> tuple[bool | None, str]:
     """Run the module as __main__ with Flask.run stubbed; read the debug flag."""
     from flask import Flask
     calls = []
 
     def fake_run(self, *args, **kwargs):
+        """Stands in for Flask.run: records its arguments, starts nothing."""
         calls.append(kwargs)
 
     os.environ.pop("FLASK_DEBUG", None)
@@ -90,7 +103,8 @@ def check_debug(app_file, route, param):
 CHECKS = {"sqli": check_sqli, "xss": check_xss, "debug": check_debug}
 
 
-def main(argv):
+def main(argv: list[str]) -> tuple[bool | None, str]:
+    """Run the check for argv = <pattern> <app_file> [route] [param]."""
     pattern, app_file = argv[0], pathlib.Path(argv[1]).resolve()
     route = argv[2] if len(argv) > 2 else ""
     param = argv[3] if len(argv) > 3 else ""

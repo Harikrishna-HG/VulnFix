@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Scans{% endblock %}
+{% block content %}
+<h1>Scans</h1>
+
+<section class="card">
+  <h2>Start a scan</h2>
+  <p class="hint">Scan only code you own or are authorised to test. Semgrep takes about 10 seconds.</p>
+  <form method="post" action="{{ url_for('start_scan') }}" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Project folder
+      <input type="text" name="project" value="{{ default_project }}" required>
+    </label>
+    <label>Authorised by
+      <input type="text" name="authorised_by" value="{{ approver }}" required
+             placeholder="Name of the person who authorised this scan">
+    </label>
+    <button type="submit" class="primary">Start scan</button>
+  </form>
+</section>
+
+<section>
+  <h2>Previous scans</h2>
+  {% if scans %}
+  <table>
+    <thead>
+      <tr><th scope="col">Scan</th><th scope="col">Project</th><th scope="col">Started (UTC)</th>
+          <th scope="col">Authorised by</th><th scope="col" class="num">Findings</th></tr>
+    </thead>
+    <tbody>
+      {% for s in scans %}
+      <tr>
+        <td><a href="{{ url_for('findings', scan_id=s.id) }}">Scan {{ s.id }}</a></td>
+        <td title="{{ s.project_path }}">{{ s.project_name }}</td>
+        <td>{{ s.started_at }}</td>
+        <td>{{ s.authorised_by }}</td>
+        <td class="num">{{ s.finding_count }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="hint">No scans yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

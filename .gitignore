@@ -4,12 +4,16 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# Scan outputs and reports
-out/
-
-# Runtime databases (lab.db and the framework's SQLite store)
+# Runtime databases (lab.db, vulnfix.db)
 *.db
 
-# Step 14: ML dataset and trained models
-data/
-models/
+# Generated output, datasets, trained models and evaluation apps.
+# The folders are kept (each has a .gitkeep); their contents are not.
+out/*
+!out/.gitkeep
+data/*
+!data/.gitkeep
+models/*
+!models/.gitkeep
+eval_apps/*
+!eval_apps/.gitkeep

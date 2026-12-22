@@ -1,8 +1,22 @@
-# Image used to validate a patch on a disposable copy (build-guide Step 10).
-# Build:  docker build -t vulnfix-validate -f docker/Dockerfile.validate .
-FROM python:3.12-slim
-RUN pip install --no-cache-dir flask pytest
-# Run as a non-root user.
-RUN useradd -m runner
+# Image for running a project's tests in isolation (optional; for future use).
+#
+# VulnFix's validate step runs the targeted test and the regression tests on a
+# disposable copy of the project, as separate local processes. This image is
+# the place to run those same tests with stronger isolation: no network, a
+# non-root user, and nothing from the host except the mounted copy.
+#
+#   docker build -t vulnfix-validate -f docker/Dockerfile.validate .
+#   docker run --rm --network none -v "<copy of the project>:/work" vulnfix-validate
+#
+FROM python:3.13-slim
+
+# Same versions as requirements.txt.
+RUN pip install --no-cache-dir flask==3.1.3 pytest==9.2.0
+
+# Never run untrusted project code as root.
+RUN useradd --create-home runner
 USER runner
 WORKDIR /work
+ENV PYTHONDONTWRITEBYTECODE=1
+
+CMD ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]

@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Scan {{ scan.id }}{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="{{ url_for('scans') }}">Scans</a> / Scan {{ scan.id }}</p>
+<h1>Scan {{ scan.id }}: {{ scan.project_name }}</h1>
+
+<dl class="facts">
+  <dt>Project</dt><dd><code>{{ scan.project_path }}</code></dd>
+  <dt>Authorised by</dt><dd>{{ scan.authorised_by }}</dd>
+  <dt>Started (UTC)</dt><dd>{{ scan.started_at }}</dd>
+  <dt>Snapshot hash</dt><dd><code title="{{ scan.snapshot_hash }}">{{ scan.snapshot_hash[:16] }}...</code></dd>
+</dl>
+
+<p><a class="button" href="{{ url_for('download_report', scan_id=scan.id) }}">Download XLSX report</a></p>
+
+<h2>Findings</h2>
+{% if findings %}
+<p class="hint">Ordered by ML score, highest first. The score is advisory; findings without a
+  score follow, ordered by rule-based priority.</p>
+<table>
+  <thead>
+    <tr><th scope="col">ID</th><th scope="col">Pattern</th><th scope="col">CWE</th>
+        <th scope="col">File:line</th><th scope="col" class="num">ML score</th>
+        <th scope="col">Status</th></tr>
+  </thead>
+  <tbody>
+    {% for f in findings %}
+    <tr>
+      <td><a href="{{ url_for('finding', finding_id=f.id) }}">#{{ f.id }}</a></td>
+      <td>{{ f.pattern }}</td>
+      <td>{{ f.cwe }}</td>
+      <td><code>{{ f.file }}:{{ f.line }}</code></td>
+      <td class="num">{{ f.ml_score|score }}</td>
+      <td><span class="status s-{{ f.status }}">{{ f.status }}</span></td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="hint">No findings in scope for this scan.</p>
+{% endif %}
+{% endblock %}

@@ -1,77 +1,89 @@
-"""Shared fixtures: a throwaway copy of the lab app and a throwaway database."""
+"""Shared fixtures: a private copy of the lab app and a throwaway database.
+
+No test touches the real lab_app/, vulnfix.db, out/ or models/: `store`
+points the whole tool at files inside pytest's tmp_path.
+"""
 import pathlib
 import shutil
 
 import pytest
 
-from framework import approval, correlate, db
-from framework.normaliser import CWE_TO_PATTERN, Finding
-from framework.patches import TEMPLATES, make_diff, read_source
+import config
+from framework import approval, correlate, db, pipeline
+from framework.adapters import semgrep_adapter
+from framework.normaliser import PATTERN_TO_CWE, Finding
 
-LAB = pathlib.Path(__file__).resolve().parents[1] / "lab_app"
-# Lines Semgrep reports in lab_app/app.py (see lab_app/labels.csv).
-LAB_LINES = {"sqli": 26, "xss": 37, "debug": 42}
-CWE = {pattern: cwe for cwe, pattern in CWE_TO_PATTERN.items()}
+LAB = config.LAB_APP_DIR
+LAB_LINES = {"sqli": 26, "xss": 37, "debug": 42}   # what Semgrep reports; see lab_app/labels.csv
+HAVE_SEMGREP = semgrep_adapter.available()
+needs_semgrep = pytest.mark.skipif(not HAVE_SEMGREP, reason="semgrep not installed")
 
 
 @pytest.fixture
 def lab(tmp_path) -> pathlib.Path:
     """A private copy of lab_app: tests may change it; the real one never."""
     dst = tmp_path / "lab_app"
-    shutil.copytree(LAB, dst, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    shutil.copytree(LAB, dst, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.db"))
     return dst
 
 
 @pytest.fixture
 def store(tmp_path, monkeypatch) -> pathlib.Path:
-    """Point the framework at a fresh vulnfix.db and run from tmp_path."""
+    """A fresh database and output folder, and no trained model (so results
+    do not depend on whether models/triage.joblib exists)."""
     path = tmp_path / "vulnfix.db"
-    monkeypatch.setattr(db, "DB_PATH", str(path))
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "DB_PATH", path)
+    monkeypatch.setattr(config, "OUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(config, "MODEL_PATH", tmp_path / "models" / "triage.joblib")
+    monkeypatch.setattr(config, "METRICS_PATH", tmp_path / "models" / "metrics.json")
     db.init()
     return path
 
 
+def store_scan(project: pathlib.Path, rows: list[dict]) -> tuple[int, list[int]]:
+    """Insert a scan of `project` with these finding rows; (scan id, finding ids)."""
+    with db.transaction() as con:
+        project_id = db.add_project(con, project.name, str(project), "Tester", approval.now())
+        scan_id = db.add_scan(con, project_id, approval.now(), approval.snapshot_hash(project))
+        ids = [db.add_finding(con, scan_id, {"ml_score": None, **row}) for row in rows]
+    return scan_id, ids
+
+
+def lab_row(lab: pathlib.Path, pattern: str) -> dict:
+    """The finding row a scan of the lab copy stores for `pattern`."""
+    finding = Finding("semgrep", pattern, PATTERN_TO_CWE[pattern],
+                      "medium" if pattern == "debug" else "high", "app.py", LAB_LINES[pattern])
+    return correlate.correlate([finding], lab)[0]
+
+
 @pytest.fixture
 def seed(lab, store):
-    """seed(pattern) -> (finding_id, patch_id): a scanned lab finding with a
-    proposed patch, inserted directly (no Semgrep needed)."""
-    def _seed(pattern: str = "sqli"):
-        line = LAB_LINES[pattern]
-        finding = Finding("semgrep", pattern, CWE[pattern], "high", "app.py", line, None, None, "")
-        correlate.place([finding], str(lab))
-        old = read_source(lab / "app.py")
-        diff = make_diff(old, TEMPLATES[pattern](old, line), "app.py")
-        con = db.connect()
-        project_id = con.execute(
-            "INSERT INTO projects (name, path, authorised_by, authorised_at) VALUES (?, ?, ?, ?)",
-            ("lab_app", str(lab), "Tester", approval.now())).lastrowid
-        scan_id = con.execute(
-            "INSERT INTO scans (project_id, started_at, snapshot_hash) VALUES (?, ?, ?)",
-            (project_id, approval.now(), approval.snapshot_hash(str(lab)))).lastrowid
-        finding_id = con.execute(
-            "INSERT INTO findings (scan_id, fingerprint, pattern, cwe, file, line, sources,"
-            " priority, status, severity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (scan_id, correlate.fingerprint(finding), pattern, CWE[pattern], "app.py", line,
-             "semgrep", 2, "patch_proposed", "high")).lastrowid
-        patch_id = con.execute(
-            "INSERT INTO patches (finding_id, diff, patch_hash, created_at) VALUES (?, ?, ?, ?)",
-            (finding_id, diff, approval.patch_hash(diff), approval.now())).lastrowid
-        con.commit()
-        con.close()
-        return finding_id, patch_id
+    """seed(pattern) -> (finding_id, patch_id): a stored scan of the lab copy
+    with one finding and a proposed patch for it (no Semgrep needed)."""
+    def _seed(pattern: str = "sqli") -> tuple[int, int]:
+        _, (finding_id,) = store_scan(lab, [lab_row(lab, pattern)])
+        return finding_id, pipeline.propose(finding_id)["patch_id"]
     return _seed
 
 
-def answers(*replies):
-    """A stand-in for input() that gives `replies` in order."""
-    it = iter(replies)
-    return lambda prompt="": next(it)
-
-
 def status(finding_id: int) -> str:
-    con = db.connect()
-    try:
+    """A finding's current status."""
+    with db.transaction() as con:
         return con.execute("SELECT status FROM findings WHERE id = ?", (finding_id,)).fetchone()[0]
-    finally:
-        con.close()
+
+
+_ALL_ROWS = {
+    "projects": "SELECT * FROM projects ORDER BY id",
+    "scans": "SELECT * FROM scans ORDER BY id",
+    "findings": "SELECT * FROM findings ORDER BY id",
+    "patches": "SELECT * FROM patches ORDER BY id",
+    "approvals": "SELECT * FROM approvals ORDER BY id",
+    "validations": "SELECT * FROM validations ORDER BY id",
+}
+
+
+def rows(table: str, **where) -> list[dict]:
+    """All rows of one table, optionally only those matching column=value."""
+    with db.transaction() as con:
+        return [dict(r) for r in con.execute(_ALL_ROWS[table])
+                if all(r[k] == v for k, v in where.items())]

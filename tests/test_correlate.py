@@ -1,64 +1,56 @@
-"""Tests for merging, fingerprints and priority (build-guide Step 6)."""
+"""Tests for handler placement, fingerprints, duplicates and priority."""
 from framework import correlate
 from framework.normaliser import Finding
 
 
-def sg(pattern, cwe, line, severity="high", file="app.py"):
-    return Finding("semgrep", pattern, cwe, severity, file, line, None, None, "")
-
-
-def zap(pattern, cwe, path, severity="high"):
-    return Finding("zap", pattern, cwe, severity, None, None,
-                   f"http://host.docker.internal:5000{path}?name=x", "name", "")
+def sg(pattern, line, severity="high", file="app.py", cwe="CWE-89"):
+    return Finding("semgrep", pattern, cwe, severity, file, line)
 
 
 def test_route_map_of_lab_app(lab):
-    routes = {f.name: f.routes for f in correlate.functions(str(lab)) if f.routes}
-    assert routes == {"index": ["/"], "user": ["/user"], "hello": ["/hello"]}
+    funcs = {f.name: (f.routes, f.param) for f in correlate.functions(lab) if f.routes}
+    assert funcs == {"index": (["/"], None), "user": (["/user"], "name"),
+                     "hello": (["/hello"], "name")}
 
 
-def test_semgrep_and_zap_merge_when_line_is_inside_the_routes_handler(lab):
-    merged = correlate.correlate(
-        [sg("sqli", "CWE-89", 26), sg("xss", "CWE-79", 37), sg("debug", "CWE-489", 42, "medium"),
-         zap("sqli", "CWE-89", "/user")],
-        str(lab))
-    by = {m["pattern"]: m for m in merged}
-    assert len(merged) == 3
-    assert by["sqli"]["sources"] == "semgrep+zap"
-    assert (by["sqli"]["file"], by["sqli"]["line"], by["sqli"]["param"]) == ("app.py", 26, "name")
-    assert by["sqli"]["handler"] == "user"
-    assert by["xss"]["sources"] == "semgrep"
-    assert by["debug"]["handler"] == correlate.MODULE
-    # severity first, then confirmed-by-both above single-source
-    assert [m["pattern"] for m in merged] == ["sqli", "xss", "debug"]
-    assert [m["priority"] for m in merged] == [1, 2, 4]
-
-
-def test_no_merge_when_cwe_differs_or_route_is_another_handler(lab):
-    merged = correlate.correlate(
-        [sg("sqli", "CWE-89", 26), zap("xss", "CWE-79", "/user"), zap("sqli", "CWE-89", "/hello")],
-        str(lab))
-    assert len(merged) == 3
-    assert {m["sources"] for m in merged} == {"semgrep", "zap"}
-
-
-def test_zap_finding_on_unknown_route_keeps_its_url_identity(lab):
-    (m,) = correlate.correlate([zap("sqli", "CWE-89", "/not-a-route")], str(lab))
-    assert m["file"] is None and m["sources"] == "zap"
+def test_place_fills_handler_route_and_param(lab):
+    sqli, xss, debug = sg("sqli", 26), sg("xss", 37, cwe="CWE-79"), sg("debug", 42, "medium")
+    correlate.place([sqli, xss, debug], lab)
+    assert (sqli.handler, sqli.url, sqli.param) == ("user", "/user", "name")
+    assert (xss.handler, xss.url, xss.param) == ("hello", "/hello", "name")
+    assert (debug.handler, debug.url, debug.param) == (correlate.MODULE, None, None)
 
 
 def test_fingerprint_ignores_line_numbers_but_not_the_handler(lab):
-    a, b, c = sg("sqli", "CWE-89", 24), sg("sqli", "CWE-89", 28), sg("sqli", "CWE-89", 36)
-    correlate.place([a, b, c], str(lab))
+    a, b, c = sg("sqli", 24), sg("sqli", 28), sg("sqli", 36)
+    correlate.place([a, b, c], lab)
     assert (a.handler, b.handler, c.handler) == ("user", "user", "hello")
     assert correlate.fingerprint(a) == correlate.fingerprint(b) != correlate.fingerprint(c)
 
 
-def test_dynamic_routes_and_trailing_slash(tmp_path):
+def test_dedupe_keeps_the_first_finding_per_handler(lab):
+    first, second, other = sg("sqli", 27), sg("sqli", 26), sg("sqli", 36)
+    correlate.place([first, second, other], lab)
+    kept = correlate.dedupe([first, second, other])
+    assert [f.line for f in kept] == [26, 36]
+
+
+def test_priority_follows_severity():
+    assert [correlate.priority(s) for s in ("high", "medium", "low", "?")] == [1, 2, 3, 3]
+
+
+def test_correlate_returns_rows_most_urgent_first(lab):
+    rows = correlate.correlate([sg("debug", 42, "medium", cwe="CWE-489"),
+                                sg("xss", 37, cwe="CWE-79"), sg("sqli", 26)], lab)
+    assert [(r["pattern"], r["priority"]) for r in rows] == [("sqli", 1), ("xss", 1), ("debug", 2)]
+    assert all(len(r["fingerprint"]) == 64 and r["sources"] == "semgrep" for r in rows)
+
+
+def test_routes_with_converters_and_blueprints(tmp_path):
     (tmp_path / "app.py").write_text(
-        "from flask import Flask\napp = Flask(__name__)\n\n"
-        "@app.get('/item/<int:item_id>/')\ndef item(item_id):\n    return 'x'\n")
-    funcs = correlate.functions(str(tmp_path))
-    assert correlate.route_for_url(funcs, "http://h/item/7").name == "item"
-    assert correlate.route_for_url(funcs, "http://h/item/7/").name == "item"
-    assert correlate.route_for_url(funcs, "http://h/item/7/extra") is None
+        "from flask import Blueprint, request\nbp = Blueprint('b', __name__)\n\n"
+        "@bp.get('/item/<int:item_id>')\n@bp.get('/item')\ndef item(item_id=0):\n"
+        "    q = request.args['q']\n    return q\n")
+    f = sg("xss", 8, cwe="CWE-79")
+    correlate.place([f], tmp_path)
+    assert (f.handler, f.url, f.param) == ("item", "/item", "q")   # the route without <...>

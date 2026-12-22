@@ -6,6 +6,7 @@ import re
 
 
 def parse(source: str) -> ast.Module | None:
+    """The module's AST, or None if it does not parse."""
     try:
         return ast.parse(source)
     except SyntaxError:
@@ -32,6 +33,7 @@ def span(source: str, node: ast.AST) -> tuple[int, int]:
     starts = _line_starts(source)
 
     def offset(lineno: int, col: int) -> int:
+        """String offset of a (line, UTF-8 byte column) position."""
         start = starts[lineno - 1]
         line = source[start:starts[lineno] if lineno < len(starts) else len(source)]
         return start + len(line.encode("utf-8")[:col].decode("utf-8"))
@@ -40,6 +42,7 @@ def span(source: str, node: ast.AST) -> tuple[int, int]:
 
 
 def segment(source: str, node: ast.AST) -> str:
+    """The exact source text of `node`."""
     s, e = span(source, node)
     return source[s:e]
 
@@ -59,5 +62,6 @@ def is_simple(expr: ast.AST) -> bool:
 
 
 def newline_of(source: str) -> str:
+    """The file's line ending: \r\n, \r or \n."""
     m = re.search(r"\r\n|\r|\n", source)
     return m.group(0) if m else "\n"

@@ -1,43 +1,76 @@
-"""Score one statement of code for triage (build-guide Step 14.4)."""
+"""Stage 4, Triage: score a finding's line of code with the trained model.
+
+The score (0..1, the model's probability that the statement is vulnerable) is
+ADVISORY: it only orders findings in lists and reports. It never applies a
+fix, never approves anything and never hides a finding.
+
+If models/triage.joblib is missing or cannot be loaded, score() returns None
+and findings keep their rule-based priority: the pipeline never fails
+because of the model.
+"""
 from __future__ import annotations
 
 import ast
 import functools
-import pathlib
+import logging
+from pathlib import Path
 
-MODEL = pathlib.Path(__file__).resolve().parents[2] / "models" / "triage.joblib"
+import config
+
+log = logging.getLogger(__name__)
 
 
-@functools.lru_cache(maxsize=1)
-def _model():
-    if not MODEL.exists():
+@functools.lru_cache(maxsize=4)
+def _load(path: str, mtime: float):
+    """Load a model once per file version (a retrained file is reloaded)."""
+    import joblib
+    # joblib files are pickles: only ever load a model you trained yourself.
+    return joblib.load(path)
+
+
+_said: set[str] = set()
+
+
+def _say_once(level: int, message: str) -> None:
+    if message not in _said:
+        _said.add(message)
+        log.log(level, message)
+
+
+def load_model():
+    """The trained model, or None (missing or unreadable: rule-based priority)."""
+    path = Path(config.MODEL_PATH)
+    if not path.is_file():
+        _say_once(logging.INFO, f"no triage model at {path}: findings keep their "
+                                "rule-based priority")
         return None
     try:
-        import joblib
-    except ImportError:
+        return _load(str(path), path.stat().st_mtime)
+    except Exception as exc:          # corrupt file, other scikit-learn version, ...
+        _say_once(logging.WARNING, f"cannot load the triage model {path} ({exc}): "
+                                   "using rule-based priority")
         return None
-    return joblib.load(MODEL)  # only ever a model you trained yourself (Step 14.3)
 
 
 def score(code: str) -> float | None:
-    """P(vulnerable) for a code string, or None until a model is trained.
-
-    The score is advisory: it is shown next to a finding, never acted on.
-    """
-    model = _model()
-    if model is None:
+    """P(vulnerable) for one statement of code, or None when there is no model."""
+    model = load_model()
+    if model is None or not code:
         return None
-    return float(model.predict_proba([code])[0][1])
+    try:
+        return round(float(model.predict_proba([code])[0][1]), 4)
+    except Exception as exc:
+        log.warning("the triage model could not score a finding (%s)", exc)
+        return None
 
 
 def statement(source: str, line: int) -> str | None:
     """The statement containing `line`, on one line, as the model was trained.
 
-    Scanners report the first line of a match: for a call split over several
-    lines that is often just `rows = con.execute(`. The model learnt whole
-    statements, so give it the whole statement. A compound statement (if, def,
-    with, ...) contributes only its header line, not its body. Falls back to the
-    physical line when the file does not parse.
+    Scanners report the first line of a match; for a call split over several
+    lines that is often just `rows = con.execute(`, so the whole statement is
+    used. A compound statement (if, def, with, ...) gives only its header
+    line. Falls back to the physical line when the file does not parse.
     """
     lines = source.splitlines()
     if not 1 <= line <= len(lines):
@@ -56,3 +89,15 @@ def statement(source: str, line: int) -> str | None:
     else:
         text = "\n".join(lines[best.lineno - 1:best.end_lineno])
     return " ".join(text.split()) or None
+
+
+def score_finding(project: str | Path, file: str, line: int | None) -> float | None:
+    """Score the statement a finding points at, or None (no line, no model)."""
+    if not (file and line) or load_model() is None:
+        return None
+    try:
+        source = (Path(project) / file).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    code = statement(source, line)
+    return score(code) if code else None

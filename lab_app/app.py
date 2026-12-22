@@ -11,7 +11,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def index():
-    # Links with parameters so ZAP's spider can discover both pages.
+    """Home page: links with parameters, so a crawler or a person finds both pages."""
     return (
         '<a href="/user?name=alice">user</a> '
         '<a href="/hello?name=alice">hello</a>'

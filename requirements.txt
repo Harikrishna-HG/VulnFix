@@ -1,12 +1,16 @@
-flask==3.1.3
-pytest==9.2.0
-semgrep==1.188.0
+# VulnFix dependencies. Pinned so every install behaves the same.
+# These versions need Python 3.12 or newer (scikit-learn 1.10 and numpy 2.5 do);
+# the VulnFix code itself uses nothing newer than Python 3.11.
 
-# ML triage model (Step 14): dataset download, training, scoring.
-# joblib (used to save and load the model) is installed with scikit-learn.
-datasets==5.2.0
-pandas==3.1.2
+flask==3.1.3          # lab app and web GUI
+pytest==9.2.0         # tests, and the regression step of validation
+semgrep==1.188.0      # the static analyser (SAST)
+
+# ML triage model
 scikit-learn==1.10.0
+pandas==3.1.2
+datasets==5.2.0       # downloads the labelled dataset from Hugging Face
+joblib==1.6.0         # saves and loads the trained model
 
-# XLSX report
+# XLSX reports
 openpyxl==3.1.5

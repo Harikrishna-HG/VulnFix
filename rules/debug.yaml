@@ -1,11 +1,11 @@
+# Flask debug mode (CWE-489): the Werkzeug debugger allows code execution.
 rules:
   - id: flask-debug-enabled
     languages: [python]
     severity: WARNING
-    message: Flask debug mode is enabled
+    message: Flask debug mode is enabled -- the debugger lets anyone who reaches it run code
     metadata:
       cwe: "CWE-489"
       pattern_key: debug
       owasp: "A05:2021 Security Misconfiguration"
-    patterns:
-      - pattern: $APP.run(..., debug=True, ...)
+    pattern: $APP.run(..., debug=True, ...)

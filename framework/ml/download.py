@@ -1,64 +1,86 @@
-"""Download a labelled dataset for the triage model (build-guide Step 14.2).
+"""Download the labelled dataset for the triage model -> data/train.csv.
 
-Dataset: DetectVul/Vudenc on Hugging Face -- Python functions from
-vulnerability-fixing commits on GitHub (the VUDENC corpus: SQL injection, XSS,
-command injection, XSRF, remote code execution, path disclosure, open
-redirect), with one label per statement: 0 = not changed by the fix, 1-7 = the
-vulnerability class of the fix that changed it. The dataset does not say which
-id is which class, so the model only learns label > 0 ("vulnerable").
+Dataset: DetectVul/Vudenc on Hugging Face, at a pinned revision so every run
+trains on the same data. It holds Python functions from vulnerability-fixing
+commits on GitHub (the VUDENC corpus: SQL injection, XSS, command injection,
+XSRF, remote code execution, path disclosure, open redirect), with a label per
+statement: 0 = not changed by the fix, 1-7 = the vulnerability class of the
+fix that changed it. The dataset does not name the classes, so the model only
+learns "vulnerable" (class 1-7) versus "safe" (0).
 
-The model scores one statement at a time, so each function is split into its
-statements. Real code (`raw_lines`) is kept, not the dataset's normalised
-`lines` (VAR_0, 'string'): the model must read code as the scanner sees it.
+The model scores one finding's line of code at a time, so each function is
+split into its statements, each flattened onto one line. The real code
+(`raw_lines`) is used, not the dataset's normalised copy (VAR_0, FUNC_1, ...).
 
-    python -m framework.ml.download        # writes data/train.csv, data/test.csv
+Columns of data/train.csv:
+    code        one statement, whitespace collapsed
+    label       1 = vulnerable, 0 = safe (what the model learns)
+    vuln_class  the dataset's class id 0-7
+    func        id of the function the statement came from (train.py keeps
+                each function on one side of the split)
+    kind        statement type (Assign, Expr, Return, ...)
+
+    python -m framework.ml.download
 """
 from __future__ import annotations
 
-import pathlib
+import logging
+from pathlib import Path
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-DATA = ROOT / "data"
+import config
+from framework import VulnFixError, setup_logging
+
+log = logging.getLogger(__name__)
+
 DATASET = "DetectVul/Vudenc"
-# Pinned so a rerun trains on exactly the same data.
 REVISION = "64202e5d4d4c6f156c3aaee32643ddae290a8b98"
 
 
 def flatten(code: str) -> str:
-    """One statement on one line: a multi-line call reads like a single line."""
+    """One statement on one line: a call split over lines reads as one line."""
     return " ".join(code.split())
 
 
-def statements(rows, split: str) -> list[dict]:
+def statements(rows, first_func: int = 0) -> list[dict]:
     """One record per non-empty statement of every function in `rows`."""
     out = []
-    for func, row in enumerate(rows):
-        for code, label, kind in zip(row["raw_lines"], row["label"], row["type"]):
+    for func, row in enumerate(rows, start=first_func):
+        for code, cls, kind in zip(row["raw_lines"], row["label"], row["type"]):
             code = flatten(code)
             if code:
-                out.append({"split": split, "func": func, "code": code,
-                            "label": int(label), "kind": kind.rstrip("'")})
+                out.append({"code": code, "label": int(int(cls) > 0), "vuln_class": int(cls),
+                            "func": func, "kind": kind.rstrip("'")})
     return out
 
 
-def main(out_dir: pathlib.Path = DATA) -> None:
+def main(out: str | Path | None = None) -> Path:
+    """Download the dataset and write it as one CSV; returns its path."""
     try:
         import pandas as pd
         from datasets import load_dataset
     except ImportError:
-        raise SystemExit("missing packages: pip install -r requirements.txt") from None
+        raise VulnFixError("missing packages: pip install -r requirements.txt") from None
 
-    print(f"downloading {DATASET} @ {REVISION[:12]} ...")
+    out = Path(out or config.TRAIN_CSV)
+    log.info("downloading %s @ %s (cached after the first time) ...", DATASET, REVISION[:12])
     ds = load_dataset(DATASET, revision=REVISION)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for split in ("train", "test"):
-        frame = pd.DataFrame(statements(ds[split], split))
-        path = out_dir / f"{split}.csv"
-        frame.to_csv(path, index=False)
-        print(f"{path}: {len(frame)} statements from {frame['func'].nunique()} functions, "
-              f"{(frame['label'] > 0).mean():.1%} labelled vulnerable")
-    print("next:  python -m framework.ml.train")
+    records: list[dict] = []
+    offset = 0                                   # function ids stay unique across halves
+    for split in ("train", "test"):              # both halves; train.py re-splits
+        records += statements(ds[split], first_func=offset)
+        offset += len(ds[split])
+    frame = pd.DataFrame(records)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(out, index=False)
+    log.info("%s: %d statements from %d functions, %.1f%% labelled vulnerable",
+             out, len(frame), frame["func"].nunique(), 100 * frame["label"].mean())
+    log.info("next:  python -m framework.ml.train")
+    return out
 
 
 if __name__ == "__main__":
-    main()
+    setup_logging()
+    try:
+        main()
+    except VulnFixError as exc:
+        raise SystemExit(f"error: {exc}") from None

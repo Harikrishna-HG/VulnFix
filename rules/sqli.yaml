@@ -1,11 +1,18 @@
+# SQL injection (CWE-89): a query built from strings instead of ? parameters.
+# Detection is wider than repair: patches/sqli.py fixes only the f-string shape
+# and declines the others, which the developer then fixes by hand.
 rules:
-  - id: flask-sqli-fstring
+  - id: flask-sqli-string-query
     languages: [python]
     severity: ERROR
-    message: Possible SQL injection -- user input in an f-string query
+    message: Possible SQL injection -- the query is built from strings; use ? parameters
     metadata:
       cwe: "CWE-89"
       pattern_key: sqli
       owasp: "A03:2021 Injection"
-    patterns:
-      - pattern: $CON.execute(f"...")
+    pattern-either:
+      - pattern: $CON.execute(f"...", ...)
+      - pattern: $CON.execute("..." % $X, ...)
+      - pattern: $CON.execute("..." + $X, ...)
+      - pattern: $CON.execute("..." + $X + "...", ...)
+      - pattern: $CON.execute("...".format(...), ...)

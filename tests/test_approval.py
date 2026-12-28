@@ -4,7 +4,8 @@ An approval covers one exact diff on one exact version of the project:
 - an approved patch proceeds to validation;
 - a patch edited after approval is refused, and the approval voided;
 - a project changed after approval is refused, and the approval voided;
-- a rejected patch never reaches validation.
+- a rejected patch never reaches validation;
+- a patch superseded by a newer proposal never reaches validation.
 """
 import shutil
 
@@ -161,6 +162,28 @@ def test_a_voided_approval_stays_void(seed, lab):
     (lab / "new.py").unlink()                                # even if undone
     with pytest.raises(VulnFixError, match=r"not approved \(voided\)"):
         validate.validate(patch)
+
+
+def test_a_superseded_patch_never_reaches_validation(seed, monkeypatch):
+    """Patch A approved and failed; patch B proposed and approved. The finding
+    is 'approved' again, but that describes B: validating A must be refused,
+    without voiding anything, and B must still pass the gate."""
+    finding, old = seed("sqli")
+    approval.approve(old, "Tester")
+    monkeypatch.setattr(validate, "_on_copy", lambda *a: {
+        "targeted_pass": 0, "regression_pass": 0, "rescan_clean": 0})
+    assert validate.validate(old)["status"] == "validation_failed"
+    new = pipeline.propose(finding)["patch_id"]
+    approval.approve(new, "Tester")
+    assert status(finding) == "approved" and new != old
+
+    with pytest.raises(VulnFixError, match=f"patch {old} was superseded by patch {new}"):
+        validate.validate(old)
+    assert status(finding) == "approved"                    # nothing voided
+    assert [a["decision"] for a in rows("approvals", patch_id=old)] == ["approved"]
+    assert len(rows("validations")) == 1                     # only the first run
+    ctx, appr = approval.check_gate(new)
+    assert (ctx["patch_id"], appr["decision"]) == (new, "approved")
 
 
 def test_runtime_files_do_not_void_an_approval(seed, lab):

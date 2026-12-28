@@ -11,7 +11,10 @@
   <dt>Snapshot hash</dt><dd><code title="{{ scan.snapshot_hash }}">{{ scan.snapshot_hash[:16] }}...</code></dd>
 </dl>
 
-<p><a class="button" href="{{ url_for('download_report', scan_id=scan.id) }}">Download XLSX report</a></p>
+<p class="buttons">
+  {% if findings %}<a class="button" href="{{ url_for('fix', scan_id=scan.id) }}">Fix all findings</a>{% endif %}
+  <a class="button secondary" href="{{ url_for('download_report', scan_id=scan.id) }}">Download XLSX report</a>
+</p>
 
 <h2>Findings</h2>
 {% if findings %}

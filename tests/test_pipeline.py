@@ -117,3 +117,30 @@ def test_declined_template_explains_why(lab, store):
     _, (finding,) = store_scan(lab, [row])
     with pytest.raises(VulnFixError, match="template declined"):
         pipeline.propose(finding)
+
+
+@pytest.mark.integration
+@needs_semgrep
+def test_prototype_runs_the_whole_cycle_in_one_command(lab, store, capsys, monkeypatch):
+    """`prototype` chains the same stages; each diff is shown and decided on;
+    the project is never written to."""
+    snapshot = approval.snapshot_hash(lab)
+    # Interactive: approve sqli and debug, reject xss with a reason.
+    answers = iter(["y", "", "n", "I will escape it in the template instead", "y", ""])
+    monkeypatch.setattr(builtins, "input", lambda prompt="": next(answers))
+    out = run(capsys, "prototype", "--project", str(lab), "--approver", "Tester")
+    assert "scan 1: 3 finding(s)" in out
+    assert out.count("+++ b/app.py") == 3                       # every diff was shown
+    assert {f["status"] for f in rows("findings", scan_id=1)} == {"validated", "rejected"}
+    assert [a["decision"] for a in rows("approvals")] == ["approved", "rejected", "approved"]
+    assert len(rows("validations")) == 2                        # the rejected one never ran
+    assert (config.OUT_DIR / "report_scan_1.xlsx").exists()
+    assert "TP 3  FP 0  FN 0" in out
+    assert "the project was not modified" in out
+    assert approval.snapshot_hash(lab) == snapshot
+
+    # --yes pre-approves everything (a demo on a lab app).
+    out = run(capsys, "prototype", "--project", str(lab), "--approver", "Tester", "--yes")
+    assert "scan 2: 3 finding(s)" in out
+    assert {f["status"] for f in rows("findings", scan_id=2)} == {"validated"}
+    assert approval.snapshot_hash(lab) == snapshot

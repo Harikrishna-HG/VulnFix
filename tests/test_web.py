@@ -128,3 +128,50 @@ def test_gui_refuses_to_listen_beyond_loopback(monkeypatch):
     monkeypatch.setattr(config, "WEB_HOST", "0.0.0.0")
     with pytest.raises(SystemExit, match="only listens on 127.0.0.1"):
         web.main()
+
+
+def test_guided_fix_page_runs_the_whole_cycle(client, lab, store, monkeypatch):
+    """/scans/<id>/fix: propose for all, decide on each diff, validate the approved."""
+    from tests.conftest import lab_row, store_scan
+    scan_id, ids = store_scan(lab, [lab_row(lab, p) for p in ("sqli", "xss", "debug")])
+    t = token(client)
+    assert client.get("/scans/99/fix").status_code == 404
+    page = client.get(f"/scans/{scan_id}").get_data(as_text=True)
+    assert "Fix all findings" in page
+
+    # Step 1: every finding gets a patch.
+    page = client.post(f"/scans/{scan_id}/fix/propose", data={"csrf_token": t},
+                       follow_redirects=True).get_data(as_text=True)
+    assert flashes(page)[0][0] == "ok" and all(status(i) == "patch_proposed" for i in ids)
+    assert page.count('class="diff"') == 3 and "Record decisions" in page
+    patches = {r["finding_id"]: r["id"] for r in rows("patches")}
+
+    # Step 2: approve sqli, reject xss with a reason, leave debug for later.
+    sqli, xss, debug = ids
+    page = client.post(f"/scans/{scan_id}/fix/decide", follow_redirects=True, data={
+        "csrf_token": t, "approver": "Web Tester",
+        f"action_{patches[sqli]}": "approve", f"reason_{patches[sqli]}": "parameterised",
+        f"action_{patches[xss]}": "reject", f"reason_{patches[xss]}": "escape in the template",
+        f"action_{patches[debug]}": "later"}).get_data(as_text=True)
+    assert [c for c, _ in flashes(page)] == ["ok", "ok"]
+    assert (status(sqli), status(xss), status(debug)) == ("approved", "rejected", "patch_proposed")
+    assert "Validate 1 approved patch(es)" in page
+
+    # Rejecting without a reason is refused and nothing else changes.
+    page = client.post(f"/scans/{scan_id}/fix/decide", follow_redirects=True, data={
+        "csrf_token": t, "approver": "Web Tester",
+        f"action_{patches[debug]}": "reject"}).get_data(as_text=True)
+    assert flashes(page)[0] == ("error", f"Patch {patches[debug]}: a reason is required to reject a patch")
+    assert status(debug) == "patch_proposed"
+
+    # Step 3: only the approved patch is validated; the rejected one never is.
+    monkeypatch.setattr(validate, "_rescan", lambda *a: 1)      # keep this test Semgrep-free
+    page = client.post(f"/scans/{scan_id}/fix/validate", data={"csrf_token": t},
+                       follow_redirects=True).get_data(as_text=True)
+    assert flashes(page) == [("ok", f"Validated: patch {patches[sqli]}.")]
+    assert status(sqli) == "validated" and len(rows("validations")) == 1
+    assert "1 of 3 validated, 1 rejected" in page
+    assert f"patch_{patches[sqli]}.diff" in page and "Download XLSX report" in page
+
+    # Without the CSRF token every step is refused.
+    assert client.post(f"/scans/{scan_id}/fix/propose").status_code == 400

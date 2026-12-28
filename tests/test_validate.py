@@ -20,12 +20,13 @@ ATTACKS = {"sqli": ("/user", "name"), "xss": ("/hello", "name"), "debug": ("", "
 VULNERABLE_QUERY = "f\"SELECT id, name FROM users WHERE name = '{name}'\""
 
 
-def probe(tmp_path, lab, pattern):
+def probe(tmp_path, lab, pattern, route=None):
     """Run probe.py against the lab copy the way validate.py does."""
     work = tmp_path / "work"
     work.mkdir(exist_ok=True)
     shutil.copy(validate.PROBE, tmp_path / "vulnfix_probe.py")
-    route, param = ATTACKS[pattern]
+    default_route, param = ATTACKS[pattern]
+    route = default_route if route is None else route
     out = subprocess.run(
         [sys.executable, str(tmp_path / "vulnfix_probe.py"), pattern, str(lab / "app.py"),
          route, param], cwd=work, capture_output=True, text=True, timeout=60)
@@ -42,6 +43,39 @@ def test_attack_fails_on_the_patched_app(tmp_path, lab, pattern):
     app = lab / "app.py"
     app.write_text(TEMPLATES[pattern](read_source(app), LAB_LINES[pattern]), encoding="utf-8")
     assert probe(tmp_path, lab, pattern)["pass"] is True
+
+
+@pytest.mark.parametrize("pattern", ["sqli", "xss"])
+@pytest.mark.parametrize("route", ["/nope", "/api/user"])
+def test_unreachable_route_is_not_run_rather_than_passed(tmp_path, lab, pattern, route):
+    """The app is still vulnerable, but the probe cannot reach the handler (wrong
+    route, blueprint url_prefix, converter): that must never count as a pass."""
+    out = probe(tmp_path, lab, pattern, route)
+    assert out["pass"] is None
+    assert "404" in out["detail"] and "not run" in out["detail"]
+
+
+def test_app_that_fails_on_a_harmless_value_is_not_run(tmp_path, lab):
+    """Without init_db.py the lab app has no users table and answers 500 to
+    everything: no verdict, instead of blaming the quote payload."""
+    (lab / "init_db.py").unlink()
+    out = probe(tmp_path, lab, "sqli")
+    assert out["pass"] is None and "500" in out["detail"] and "not run" in out["detail"]
+
+
+def test_unreachable_route_fails_validation(lab, store, seed, monkeypatch):
+    """End to end: a finding whose stored route cannot be requested ends as
+    validation_failed with the targeted test "not run", never validated."""
+    from framework import db
+    finding, patch = seed("sqli")
+    with db.transaction() as con:
+        con.execute("UPDATE findings SET url = ? WHERE id = ?", ("/api/user", finding))
+    approval.approve(patch, "Tester")
+    monkeypatch.setattr(validate, "_rescan", lambda *a: 1)
+    r = validate.validate(patch)
+    assert r["targeted_pass"] is None and r["regression_pass"] == 1
+    assert r["status"] == "validation_failed" == status(finding)
+    assert any("NOT RUN" in line and "not reachable" in line for line in r["log"])
 
 
 def copy_folder(result) -> Path:

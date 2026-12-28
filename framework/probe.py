@@ -5,6 +5,9 @@ Python process, so the patched copy -- not the original -- is what gets
 imported. Each check uses the Flask test client (no server, no network).
 It prints one JSON line: {"pass": true|false|null, "detail": "..."}.
 pass = true means the attack no longer works; null means it could not be run.
+A check runs only if the route answers a harmless value normally: a 404/405
+(wrong route, url_prefix, POST-only) or a 500 (no database) gives null, never
+a vacuous pass.
 
     sqli   a lone quote must not break the query, and ' OR '1'='1 must not
            change the result compared with a value that matches nothing
@@ -56,11 +59,24 @@ def get(client, route: str, param: str, value: str) -> tuple[int, str]:
         return 500, f"{type(exc).__name__}: {exc}"
 
 
-def check_sqli(app_file: pathlib.Path, route: str, param: str) -> tuple[bool, str]:
+def unreachable(status: int) -> str | None:
+    """Why a check cannot run, judging by the response to a harmless value;
+    None when the route answered normally."""
+    if status in (404, 405):
+        return f"HTTP {status} for a harmless value: {{route}} is not reachable with a GET"
+    if status >= 500:
+        return f"HTTP {status} for a harmless value: the app fails before the payload matters"
+    return None
+
+
+def check_sqli(app_file: pathlib.Path, route: str, param: str) -> tuple[bool | None, str]:
     """SQL injection payloads must behave exactly like a harmless value."""
     seed_database(app_file.parent)
     client = load_flask_app(app_file).test_client()
     base = get(client, route, param, NO_MATCH)
+    problem = unreachable(base[0])
+    if problem:
+        return None, problem.format(route=route) + "; targeted test not run"
     quote = get(client, route, param, "'")
     tautology = get(client, route, param, "' OR '1'='1")
     if quote[0] >= 500:
@@ -70,9 +86,12 @@ def check_sqli(app_file: pathlib.Path, route: str, param: str) -> tuple[bool, st
     return True, f"quote and tautology payloads in {param} behave like a normal value"
 
 
-def check_xss(app_file: pathlib.Path, route: str, param: str) -> tuple[bool, str]:
+def check_xss(app_file: pathlib.Path, route: str, param: str) -> tuple[bool | None, str]:
     """A <script> payload must not be reflected unescaped."""
     client = load_flask_app(app_file).test_client()
+    problem = unreachable(get(client, route, param, NO_MATCH)[0])
+    if problem:
+        return None, problem.format(route=route) + "; targeted test not run"
     resp = client.get(route, query_string={param: XSS_PAYLOAD})
     body = resp.get_data(as_text=True)
     if XSS_PAYLOAD in body:

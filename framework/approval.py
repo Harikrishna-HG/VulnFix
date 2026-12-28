@@ -10,7 +10,8 @@ check_gate() runs before validation, the only step that applies a patch. It
 recomputes both hashes, and if either differs from the approved one it VOIDS
 the approval: a "voided" decision is recorded, the finding's status becomes
 "voided", and a new patch must be proposed and reviewed. A rejected patch can
-never pass the gate.
+never pass the gate, and neither can a patch that a newer proposal for the
+same finding has superseded: only the finding's latest patch is ever tested.
 """
 from __future__ import annotations
 
@@ -152,8 +153,9 @@ def check_gate(patch_id: int):
     """Allow validation only for an approved patch whose hashes still match.
 
     Returns (patch context row, approval row). Raises VulnFixError when the
-    patch is not approved (e.g. rejected) or its finding is past "approved".
-    If the stored diff or the project differs from what was approved, the
+    patch is not approved (e.g. rejected), its finding is past "approved", or
+    a newer patch has since been proposed for the same finding (the finding's
+    status then describes that newer patch, not this one). If the stored diff or the project differs from what was approved, the
     approval is voided first (recorded in the database), then refused.
     """
     problems: list[str] = []
@@ -168,6 +170,10 @@ def check_gate(patch_id: int):
         if ctx["status"] != "approved":
             raise VulnFixError(f"finding {ctx['id']} is '{ctx['status']}'; only an approved patch "
                                "that has not been validated yet can be validated")
+        newest = db.latest_patch_id(con, ctx["id"])
+        if newest != patch_id:
+            raise VulnFixError(f"patch {patch_id} was superseded by patch {newest} for finding "
+                               f"{ctx['id']}; validate patch {newest} instead")
 
         current_patch = patch_hash(ctx["diff"])
         current_snapshot = snapshot_hash(_project_dir(ctx))

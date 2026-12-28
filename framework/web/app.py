@@ -9,6 +9,11 @@ pipeline logic here.
     /scans                         start a scan, list scans
     /scans/<id>                    a scan's findings, highest ML score first
     /scans/<id>/report.xlsx        download the XLSX report
+    /scans/<id>/fix                the guided fix: every finding of the scan
+                                   on one page, in three steps
+    POST /scans/<id>/fix/propose   step 1: propose a patch for every finding
+    POST /scans/<id>/fix/decide    step 2: approve or reject each shown diff
+    POST /scans/<id>/fix/validate  step 3: validate every approved patch
     /findings/<id>                 one finding: its patch as a diff, the
                                    decision and the validation results
     POST /findings/<id>/propose    propose a template patch
@@ -29,6 +34,7 @@ from __future__ import annotations
 import hmac
 import logging
 import secrets
+from pathlib import Path
 
 from flask import (Flask, abort, flash, redirect, render_template, request, send_file,
                    session, url_for)
@@ -120,7 +126,9 @@ def create_app() -> Flask:
         except VulnFixError as exc:
             flash(str(exc), "error")
             return redirect(url_for("scans"))
-        flash(f"Scan {r['scan_id']} finished: {r['findings']} finding(s).", "ok")
+        flash(f"Scan {r['scan_id']} finished: {r['findings']} finding(s)."
+              + (" Use 'Fix all findings' to propose, review and validate them." if r["findings"]
+                 else ""), "ok")
         return redirect(url_for("findings", scan_id=r["scan_id"]))
 
     @app.get("/scans/<int:scan_id>")
@@ -149,6 +157,107 @@ def create_app() -> Flask:
         except VulnFixError:
             abort(404)
         return render_template("finding.html", **detail)
+
+    # --- the guided fix: one page for a whole scan ----------------------------------------
+    def fix_items(scan_id: int) -> list[dict]:
+        """finding_detail() of every finding of the scan (404 if no such scan)."""
+        try:
+            return [pipeline.finding_detail(f["id"]) for f in pipeline.list_findings(scan_id)]
+        except VulnFixError:
+            abort(404)
+
+    @app.get("/scans/<int:scan_id>/fix")
+    def fix(scan_id: int):
+        """Guided fix: propose for all, decide on each diff, validate all approved."""
+        items = fix_items(scan_id)
+        counts = {
+            "total": len(items),
+            "propose": sum(1 for i in items if i["can_propose"]),
+            "decide": sum(1 for i in items if i["can_decide"]),
+            "validate": sum(1 for i in items if i["can_validate"]),
+            "validated": sum(1 for i in items if i["finding"]["status"] == "validated"),
+            "rejected": sum(1 for i in items if i["finding"]["status"] == "rejected"),
+        }
+        diffs = {i["latest_patch"]["id"]: str(Path(config.OUT_DIR) / f"patch_{i['latest_patch']['id']}.diff")
+                 for i in items if i["latest_patch"]}
+        return render_template("fix.html", scan=pipeline.get_scan(scan_id), items=items,
+                               counts=counts, out_dir=str(config.OUT_DIR), diffs=diffs)
+
+    @app.post("/scans/<int:scan_id>/fix/propose")
+    def fix_propose(scan_id: int):
+        """Step 1: propose a template patch for every finding that can take one."""
+        proposed, declined = [], []
+        for item in fix_items(scan_id):
+            if not item["can_propose"]:
+                continue
+            fid = item["finding"]["id"]
+            try:
+                pipeline.propose(fid)
+                proposed.append(f"#{fid}")
+            except VulnFixError as exc:
+                declined.append(f"#{fid}: {exc}")
+        if proposed:
+            flash(f"Patches proposed for {', '.join(proposed)}. Read each diff, then decide.", "ok")
+        for text in declined:
+            flash(f"No patch for {text}", "error")
+        if not proposed and not declined:
+            flash("Nothing to propose: every finding already has a patch.", "ok")
+        return redirect(url_for("fix", scan_id=scan_id))
+
+    @app.post("/scans/<int:scan_id>/fix/decide")
+    def fix_decide(scan_id: int):
+        """Step 2: record the developer's decision on each shown diff.
+
+        The form carries action_<patch id> (approve, reject or later) and
+        reason_<patch id> for every patch awaiting a decision."""
+        name = request.form.get("approver", "")
+        session["approver"] = name.strip()[:100]
+        approved, rejected, later = [], [], []
+        for item in fix_items(scan_id):
+            if not item["can_decide"]:
+                continue
+            pid = item["latest_patch"]["id"]
+            action = request.form.get(f"action_{pid}", "later")
+            reason = request.form.get(f"reason_{pid}", "")
+            try:
+                if action == "approve":
+                    approval.approve(pid, name, reason)
+                    approved.append(f"patch {pid}")
+                elif action == "reject":
+                    approval.reject(pid, name, reason)
+                    rejected.append(f"patch {pid}")
+                else:
+                    later.append(f"patch {pid}")
+            except VulnFixError as exc:
+                flash(f"Patch {pid}: {exc}", "error")
+        if approved:
+            flash(f"Approved: {', '.join(approved)}. Validate them in step 3.", "ok")
+        if rejected:
+            flash(f"Rejected: {', '.join(rejected)} (fix by hand).", "ok")
+        if later and not approved and not rejected:
+            flash("No decision recorded: choose Approve or Reject for at least one patch.", "error")
+        return redirect(url_for("fix", scan_id=scan_id))
+
+    @app.post("/scans/<int:scan_id>/fix/validate")
+    def fix_validate(scan_id: int):
+        """Step 3: validate every approved patch, each on its own disposable copy."""
+        passed, failed = [], []
+        for item in fix_items(scan_id):
+            if not item["can_validate"]:
+                continue
+            pid = item["latest_patch"]["id"]
+            try:
+                r = validation.validate(pid)
+                (passed if r["status"] == "validated" else failed).append(f"patch {pid}")
+            except VulnFixError as exc:
+                flash(f"Patch {pid}: {exc}", "error")
+        if passed:
+            flash(f"Validated: {', '.join(passed)}.", "ok")
+        if failed:
+            flash(f"Validation failed: {', '.join(failed)}. See the log on each finding.", "error")
+        if not passed and not failed:
+            flash("Nothing to validate: approve a patch first.", "error")
+        return redirect(url_for("fix", scan_id=scan_id))
 
     # --- actions (POST, CSRF-checked) ----------------------------------------------------
     def finding_of(patch_id: int) -> int:

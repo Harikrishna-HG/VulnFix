@@ -115,6 +115,26 @@ python -m framework.cli scan --project lab_app --authorised-by "Your Name"
 
 To reset the lab app afterwards, run `git checkout lab_app/app.py`.
 
+### The whole cycle in one command
+
+`prototype` runs the same stages back to back on one project: scan, then for
+each finding propose, show the diff, ask you to approve or reject it, validate
+what you approved, and finally write the report and the accuracy table. It is
+the quickest demonstration of the prototype, and it never modifies the project.
+
+```powershell
+python -m framework.cli prototype --project lab_app --approver "Your Name"          # asks per patch
+python -m framework.cli prototype --project lab_app --approver "Your Name" --yes    # approves every patch
+```
+
+`--yes` is for demos on a lab app, where every template fix is known to be
+right. On a real project, read each diff. To keep a demo apart from your real
+results, point the tool at its own database and output folder first:
+
+```powershell
+$env:VULNFIX_DB = "out/prototype/vulnfix.db"; $env:VULNFIX_OUT = "out/prototype"
+```
+
 ## 4. The web GUI
 
 ```powershell
@@ -126,8 +146,9 @@ Open <http://127.0.0.1:5001>.
 | Page | What you can do |
 |---|---|
 | **Scans** | Start a scan (an "Authorised by" name is required); list previous scans |
-| **Findings** | A scan's findings ordered by ML score: pattern, CWE, file:line, ML score, status; download the XLSX report |
-| **Finding** | Propose a patch; read it as a unified diff; **Approve** or **Reject** (a reason is required to reject); then **Validate** and see the four results |
+| **Findings** | A scan's findings ordered by ML score: pattern, CWE, file:line, ML score, status; download the XLSX report; open **Fix all findings** |
+| **Fix** | The whole cycle for one scan on one page, in three steps: **Propose patches** for every finding; read every diff and **Approve**, **Reject** (reason required) or leave it for later; **Validate** all approved patches. Ends with the `git apply` lines and the report |
+| **Finding** | The same for one finding: propose a patch; read it as a unified diff; **Approve** or **Reject**; then **Validate** and see the four results |
 
 The GUI can approve patches, so it protects itself:
 - **Loopback only:** it listens on 127.0.0.1 and refuses to start on any other
@@ -180,7 +201,7 @@ python -m pytest -q -m "not integration"  # skip the end-to-end Semgrep run
 | `test_approval.py` | approved patch proceeds; edited patch or changed project voids the approval; rejected patch never validates |
 | `test_validate.py` | attacks work before and fail after; correct patch is validated; broken patches fail; the copy is always deleted |
 | `test_web.py` | approve and validate through the GUI; CSRF, host check, escaping |
-| `test_pipeline.py` | a full CLI cycle on a lab copy with real Semgrep, then `git apply` and a rescan resolves everything |
+| `test_pipeline.py` | a full CLI cycle on a lab copy with real Semgrep, then `git apply` and a rescan resolves everything; `prototype` does the same in one command |
 | `test_ml.py`, `test_report.py`, `test_accuracy.py`, ... | ML training and fallback, XLSX safety, detection accuracy |
 | `test_architecture.py` | SQL only in `db.py`, never built from values; CLI and GUI are thin |
 | `lab_app/tests/` | the lab app's normal behaviour: the regression tests validation re-runs |
@@ -225,7 +246,8 @@ decision:
 Before a patch is applied, `check_gate()` recomputes both. If either differs,
 it records a `voided` decision, sets the finding to `voided`, and refuses to
 validate. A new patch must then be proposed and reviewed. A rejected patch can
-never pass the gate.
+never pass the gate, and neither can a patch that a newer proposal for the same
+finding has superseded: only the finding's latest patch is ever validated.
 
 ### Validation (security-critical)
 
@@ -236,6 +258,9 @@ never pass the gate.
    - SQLi: a lone quote and `' OR '1'='1` behave like a harmless value.
    - XSS: a `<script>` payload is not reflected.
    - Debug: `app.run()` is no longer called with `debug=True`.
+   - The check runs only if the route answers a harmless value normally. A
+     404/405 (wrong route, blueprint prefix, POST-only handler) or a 500 (no
+     database) counts as "not run", never as a pass, so validation fails.
 4. **Regression tests:** the project's own tests still pass, e.g. `lab_app/tests`.
 5. **Rescan:** Semgrep no longer reports the finding.
 6. The copy is deleted in a `finally:` block. The original's snapshot hash is

@@ -11,6 +11,8 @@
     python -m framework.cli validate --patch 1
     python -m framework.cli report   --scan 1 [--out out/report.xlsx]
     python -m framework.cli evaluate --scan 1         accuracy against labels.csv
+    python -m framework.cli prototype --project lab_app --approver "Your Name" [--yes]
+                                     the whole cycle in one run (a prototype demo)
 
 Each command calls one framework function and prints what it returns. All
 logic lives in the framework; this file only reads arguments and formats
@@ -20,7 +22,9 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
+import config
 from framework import VulnFixError, accuracy, approval, db, pipeline, report, setup_logging
 from framework import validate as validation
 
@@ -144,6 +148,87 @@ def cmd_evaluate(args) -> None:
                    r["finding"]] for r in ev["labels"]]))
 
 
+def cmd_prototype(args) -> None:
+    """prototype: scan -> propose -> approve -> validate -> report -> evaluate in one run.
+
+    Nothing new happens here: every step is the same framework call the single
+    commands make. Each diff is shown and the developer is asked to approve it,
+    unless --yes pre-approves every proposed patch (a demo on a lab app). The
+    project is never modified; patches are only tested on a disposable copy.
+    """
+    name = args.approver.strip()
+    if not name:
+        raise VulnFixError("an approver name is required")
+    print(f"== 1-4 scan: {args.project}")
+    scan = pipeline.scan(args.project, name)
+    scan_id = scan["scan_id"]
+    findings = pipeline.list_findings(scan_id)
+    print(f"scan {scan_id}: {len(findings)} finding(s), {scan['scored']} scored by the ML model")
+    if findings:
+        print(_table(["id", "ml_score", "priority", "pattern", "cwe", "location", "route"],
+                     [[f["id"], _score(f["ml_score"]), f["priority"], f["pattern"], f["cwe"],
+                       f"{f['file']}:{f['line']}", f["url"]] for f in findings]))
+
+    outcome = []                                   # one row per finding, for the summary
+    for f in findings:
+        row = {"finding": f["id"], "pattern": f["pattern"], "location": f"{f['file']}:{f['line']}",
+               "patch": None, "decision": "-", "status": f["status"]}
+        outcome.append(row)
+        print(f"\n== 5 propose: finding {f['id']} ({f['pattern']}, {f['cwe']})")
+        try:
+            proposed = pipeline.propose(f["id"])
+        except VulnFixError as exc:
+            print(f"declined: {exc}")
+            row["decision"] = "no patch"
+            continue
+        row["patch"] = proposed["patch_id"]
+        print(proposed["diff"])
+        print(f"patch {proposed['patch_id']} (hash {proposed['patch_hash'][:12]}), "
+              f"saved to {proposed['diff_file']}")
+
+        print(f"== 6 approve: patch {proposed['patch_id']}")
+        decision, reason = ("approve", "approved in a prototype run") if args.yes else (None, None)
+        while decision is None:
+            answer = _ask("Approve this exact patch? [y/n]: ").lower()
+            decision = {"y": "approve", "yes": "approve", "n": "reject", "no": "reject"}.get(answer)
+        if reason is None:
+            reason = _ask("Reason" + (" (required): " if decision == "reject" else " (optional): "))
+        decided = approval.decide(proposed["patch_id"], name, decision, reason or "")
+        row["decision"] = decided["decision"]
+        print(f"patch {decided['patch_id']} {decided['decision']} by {decided['approver']} "
+              f"(patch {decided['patch_hash'][:12]}, project {decided['snapshot_hash'][:12]})")
+        if decided["decision"] != "approved":
+            row["status"] = "rejected"
+            continue
+
+        print(f"== 7 validate: patch {proposed['patch_id']} on a disposable copy")
+        v = validation.validate(proposed["patch_id"])
+        for key in ("targeted_pass", "regression_pass", "rescan_clean", "original_untouched"):
+            print(f"  {key:<20} {({1: 'yes', 0: 'NO'}).get(v[key], 'not run')}")
+        print(f"  {'seconds':<20} {v['seconds']}")
+        row["status"] = v["status"]
+
+    print(f"\n== 8 report: scan {scan_id}")
+    path = report.export(scan_id, args.out)
+    print(f"report written to {path}")
+    ev = accuracy.for_scan(scan_id)
+    if ev is not None:
+        m = ev["metrics"]
+        print(f"accuracy against {ev['labels_file']}: TP {m['tp']}  FP {m['fp']}  FN {m['fn']}  "
+              f"TN {m['tn']}  precision {m['precision']}  recall {m['recall']}  F1 {m['f1']}")
+
+    print("\n== summary")
+    print(_table(["finding", "pattern", "location", "patch", "decision", "status"],
+                 [[r["finding"], r["pattern"], r["location"], r["patch"], r["decision"],
+                   r["status"]] for r in outcome]))
+    validated = [str(r["patch"]) for r in outcome if r["status"] == "validated"]
+    if validated:
+        print(f"\nthe project was not modified. To fix it, apply the validated diff(s) and rescan:")
+        for patch in validated:
+            print(f"  git apply --directory={args.project} {Path(config.OUT_DIR) / f'patch_{patch}.diff'}")
+        print(f'  python -m framework.cli scan --project {args.project} --authorised-by "{name}"')
+
+
 # --- argument parsing ------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -185,6 +270,16 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("evaluate", help="compare a scan with the project's labels.csv")
     s.add_argument("--scan", type=int, required=True)
     s.set_defaults(func=cmd_evaluate)
+
+    s = sub.add_parser("prototype", help="the whole cycle in one run: scan, propose, approve, "
+                                         "validate, report, evaluate")
+    s.add_argument("--project", required=True, help="the project folder, e.g. lab_app")
+    s.add_argument("--approver", required=True,
+                   help="your name: it authorises the scan and signs each decision")
+    s.add_argument("--yes", action="store_true",
+                   help="approve every proposed patch without asking (demo on a lab app)")
+    s.add_argument("--out", help="the .xlsx report (default out/report_scan_<id>.xlsx)")
+    s.set_defaults(func=cmd_prototype)
     return p
 
 

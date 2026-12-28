@@ -100,3 +100,18 @@ table.results th { font-weight: 400; }
 .r-pass { color: var(--ok-text); font-weight: 700; }
 .r-fail { color: var(--bad-text); font-weight: 700; }
 .r-not { color: var(--muted); }
+
+/* the guided fix page */
+ol.steps { display: flex; gap: .75rem; list-style: none; padding: 0; margin: 1rem 0; flex-wrap: wrap; }
+ol.steps li { flex: 1 1 200px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .6rem .9rem; display: grid; }
+ol.steps li span { color: var(--muted); font-size: .9rem; }
+ol.steps li.now { border-color: var(--accent); box-shadow: inset 4px 0 0 var(--accent); }
+ol.steps li.done { background: var(--ok-bg); border-color: #b9dec4; }
+form.stack.wide { max-width: none; }
+.card.finding h2 { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+.card.finding h2 .status { margin-left: auto; }
+fieldset.decision { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .9rem; display: grid; gap: .6rem; }
+fieldset.decision legend { font-weight: 600; padding: 0 .3rem; }
+label.radio { display: inline-flex; gap: .35rem; align-items: center; font-weight: 500; }
+.button.secondary { background: #fff; color: var(--accent); }
+p.buttons { display: flex; gap: .6rem; flex-wrap: wrap; }

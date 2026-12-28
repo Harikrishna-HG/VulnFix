@@ -246,6 +246,13 @@ def patch_context(con, patch_id: int) -> sqlite3.Row | None:
         (patch_id,)).fetchone()
 
 
+def latest_patch_id(con, finding_id: int) -> int | None:
+    """The id of the newest patch proposed for a finding, or None."""
+    row = con.execute("SELECT MAX(id) AS id FROM patches WHERE finding_id = ?",
+                      (finding_id,)).fetchone()
+    return row["id"] if row else None
+
+
 def patches_for_finding(con, finding_id: int) -> list[sqlite3.Row]:
     """Every patch proposed for a finding, oldest first."""
     return con.execute("SELECT * FROM patches WHERE finding_id = ? ORDER BY id",

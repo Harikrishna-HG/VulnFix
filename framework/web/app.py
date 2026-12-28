@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 import secrets
 from pathlib import Path
 
@@ -95,6 +96,30 @@ def create_app() -> Flask:
         if line.startswith(("+++", "---")):
             return "meta"
         return {"+": "add", "-": "del", "@": "hunk"}.get(line[:1], "")
+
+    HUNK = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+    @app.template_filter("difflines")
+    def difflines(diff: str) -> list[dict]:
+        """A unified diff as rows {cls, old, new, text}, with the old and new
+        file line numbers of each line, read from the hunk headers."""
+        rows, old, new = [], None, None
+        for line in diff.splitlines():
+            cls, o, n = diffclass(line), "", ""
+            if cls == "hunk":
+                m = HUNK.match(line)
+                old, new = (int(m.group(1)), int(m.group(2))) if m else (None, None)
+            elif line.startswith("\\"):           # "\ No newline at end of file"
+                cls = "meta"
+            elif cls != "meta" and old is not None:
+                if cls == "del":
+                    o, old = old, old + 1
+                elif cls == "add":
+                    n, new = new, new + 1
+                else:
+                    o, n, old, new = old, new, old + 1, new + 1
+            rows.append({"cls": cls, "old": o, "new": n, "text": line})
+        return rows
 
     @app.template_filter("check")
     def check(value) -> str:

@@ -2,44 +2,61 @@
 {% block title %}Scan {{ scan.id }}{% endblock %}
 {% block content %}
 <p class="crumbs"><a href="{{ url_for('scans') }}">Scans</a> / Scan {{ scan.id }}</p>
-<h1>Scan {{ scan.id }}: {{ scan.project_name }}</h1>
+<div class="page-head">
+  <div>
+    <h1>Scan {{ scan.id }}: {{ scan.project_name }}</h1>
+    <p class="lead">Authorised by {{ scan.authorised_by }}, started {{ scan.started_at }} (UTC).</p>
+  </div>
+  <p class="buttons">
+    {% if findings %}<a class="button" href="{{ url_for('fix', scan_id=scan.id) }}">Fix all findings</a>{% endif %}
+    <a class="button secondary" href="{{ url_for('download_report', scan_id=scan.id) }}">Download XLSX report</a>
+  </p>
+</div>
 
-<dl class="facts">
-  <dt>Project</dt><dd><code>{{ scan.project_path }}</code></dd>
-  <dt>Authorised by</dt><dd>{{ scan.authorised_by }}</dd>
-  <dt>Started (UTC)</dt><dd>{{ scan.started_at }}</dd>
-  <dt>Snapshot hash</dt><dd><code title="{{ scan.snapshot_hash }}">{{ scan.snapshot_hash[:16] }}...</code></dd>
-</dl>
-
-<p class="buttons">
-  {% if findings %}<a class="button" href="{{ url_for('fix', scan_id=scan.id) }}">Fix all findings</a>{% endif %}
-  <a class="button secondary" href="{{ url_for('download_report', scan_id=scan.id) }}">Download XLSX report</a>
-</p>
+<section class="card">
+  <dl class="facts">
+    <dt>Project</dt><dd><code>{{ scan.project_path }}</code></dd>
+    <dt>Snapshot hash</dt><dd><code title="{{ scan.snapshot_hash }}">{{ scan.snapshot_hash[:16] }}...</code>
+      <span class="hint">the project as it was when scanned; a change voids any approval</span></dd>
+  </dl>
+</section>
 
 <h2>Findings</h2>
 {% if findings %}
-<p class="hint">Ordered by ML score, highest first. The score is advisory; findings without a
-  score follow, ordered by rule-based priority.</p>
+<div class="summary">
+  <span class="label">{{ findings|length }} finding(s):</span>
+  {% for st, group in findings|groupby('status') %}<span class="status s-{{ st }}">{{ group|length }} {{ st }}</span>{% endfor %}
+  <span class="label">patterns:</span>
+  {% for pt, group in findings|groupby('pattern') %}<span class="pattern p-{{ pt }}">{{ group|length }} {{ pt }}</span>{% endfor %}
+</div>
+<div class="table-wrap">
 <table>
   <thead>
-    <tr><th scope="col">ID</th><th scope="col">Pattern</th><th scope="col">CWE</th>
-        <th scope="col">File:line</th><th scope="col" class="num">ML score</th>
-        <th scope="col">Status</th></tr>
+    <tr><th scope="col">ID</th><th scope="col">Pattern</th><th scope="col">Severity</th>
+        <th scope="col">Location</th><th scope="col">Route</th>
+        <th scope="col" class="num">ML score</th><th scope="col">Status</th></tr>
   </thead>
   <tbody>
     {% for f in findings %}
     <tr>
       <td><a href="{{ url_for('finding', finding_id=f.id) }}">#{{ f.id }}</a></td>
-      <td>{{ f.pattern }}</td>
-      <td>{{ f.cwe }}</td>
+      <td><span class="pattern p-{{ f.pattern }}">{{ f.pattern }}</span> <span class="hint">{{ f.cwe }}</span></td>
+      <td>{% if f.severity %}<span class="sev sev-{{ f.severity }}">{{ f.severity }}</span>{% else %}-{% endif %}</td>
       <td><code>{{ f.file }}:{{ f.line }}</code></td>
-      <td class="num">{{ f.ml_score|score }}</td>
+      <td>{% if f.url %}<code>{{ f.url }}{% if f.param %}?{{ f.param }}={% endif %}</code>{% else %}<span class="hint">module level</span>{% endif %}</td>
+      <td class="num">
+        {% if f.ml_score is not none %}<span class="score"><span class="bar b{{ (f.ml_score * 10)|round|int }}"><i></i></span>{{ f.ml_score|score }}</span>
+        {% else %}<span class="hint" title="No trained model: ordered by rule-based priority">- (p{{ f.priority }})</span>{% endif %}
+      </td>
       <td><span class="status s-{{ f.status }}">{{ f.status }}</span></td>
     </tr>
     {% endfor %}
   </tbody>
 </table>
+</div>
+<p class="hint">Ordered by ML score, highest first. The score is advisory; findings without a
+  score follow, ordered by rule-based priority (p1 = fix first).</p>
 {% else %}
-<p class="hint">No findings in scope for this scan.</p>
+<p class="empty">No findings in scope for this scan.</p>
 {% endif %}
 {% endblock %}

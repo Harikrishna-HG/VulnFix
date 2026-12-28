@@ -1,46 +1,67 @@
 {% extends "base.html" %}
 {% block title %}Scans{% endblock %}
 {% block content %}
-<h1>Scans</h1>
+<div class="page-head">
+  <div>
+    <h1>Scans</h1>
+    <p class="lead">Scan a Flask project with Semgrep, review the proposed fixes, and validate the
+      ones you approve on a disposable copy. The project itself is never modified.</p>
+  </div>
+</div>
 
-<section class="card">
-  <h2>Start a scan</h2>
-  <p class="hint">Scan only code you own or are authorised to test. Semgrep takes about 10 seconds.</p>
-  <form method="post" action="{{ url_for('start_scan') }}" class="stack">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label>Project folder
-      <input type="text" name="project" value="{{ default_project }}" required>
-    </label>
-    <label>Authorised by
-      <input type="text" name="authorised_by" value="{{ approver }}" required
-             placeholder="Name of the person who authorised this scan">
-    </label>
-    <button type="submit" class="primary">Start scan</button>
-  </form>
-</section>
+<div class="grid-2">
+  <section class="card">
+    <h2>Start a scan</h2>
+    <p class="hint">Scan only code you own or are authorised to test. Semgrep takes about 10 seconds.</p>
+    <form method="post" action="{{ url_for('start_scan') }}" class="stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label>Project folder
+        <input type="text" name="project" value="{{ default_project }}" required>
+      </label>
+      <label>Authorised by
+        <input type="text" name="authorised_by" value="{{ approver }}" required
+               placeholder="Name of the person who authorised this scan">
+      </label>
+      <div class="buttons"><button type="submit" class="primary">Start scan</button></div>
+    </form>
+  </section>
 
-<section>
-  <h2>Previous scans</h2>
-  {% if scans %}
-  <table>
-    <thead>
-      <tr><th scope="col">Scan</th><th scope="col">Project</th><th scope="col">Started (UTC)</th>
-          <th scope="col">Authorised by</th><th scope="col" class="num">Findings</th></tr>
-    </thead>
-    <tbody>
-      {% for s in scans %}
-      <tr>
-        <td><a href="{{ url_for('findings', scan_id=s.id) }}">Scan {{ s.id }}</a></td>
-        <td title="{{ s.project_path }}">{{ s.project_name }}</td>
-        <td>{{ s.started_at }}</td>
-        <td>{{ s.authorised_by }}</td>
-        <td class="num">{{ s.finding_count }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  {% else %}
-  <p class="hint">No scans yet.</p>
-  {% endif %}
-</section>
+  <section class="card">
+    <h2>How a finding is fixed</h2>
+    <ol class="pipeline">
+      <li><strong>Scan</strong><span>Semgrep finds SQL injection, reflected XSS and Flask debug mode; the ML score orders the findings.</span></li>
+      <li><strong>Propose</strong><span>A template turns each finding into a diff, or declines when the code is not a shape it knows.</span></li>
+      <li><strong>Approve</strong><span>You read the exact diff and approve or reject it. Both the diff and the project are hashed.</span></li>
+      <li><strong>Validate</strong><span>The patch is tested on a disposable copy: targeted attack, regression tests, rescan.</span></li>
+      <li><strong>Apply</strong><span>You apply the validated diff with <code>git apply</code> and scan again.</span></li>
+    </ol>
+  </section>
+</div>
+
+<h2>Previous scans</h2>
+{% if scans %}
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th scope="col">Scan</th><th scope="col">Project</th><th scope="col">Started (UTC)</th>
+        <th scope="col">Authorised by</th><th scope="col" class="num">Findings</th><th scope="col"></th></tr>
+  </thead>
+  <tbody>
+    {% for s in scans %}
+    <tr>
+      <td><a href="{{ url_for('findings', scan_id=s.id) }}">Scan {{ s.id }}</a></td>
+      <td title="{{ s.project_path }}">{{ s.project_name }}</td>
+      <td>{{ s.started_at }}</td>
+      <td>{{ s.authorised_by }}</td>
+      <td class="num"><span class="count">{{ s.finding_count }}</span></td>
+      <td class="actions"><a href="{{ url_for('findings', scan_id=s.id) }}">Findings</a>
+        {%- if s.finding_count %}<a href="{{ url_for('fix', scan_id=s.id) }}">Fix</a>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="empty">No scans yet. Start one above: the lab app is a good first target.</p>
+{% endif %}
 {% endblock %}

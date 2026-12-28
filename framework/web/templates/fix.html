@@ -3,19 +3,23 @@
 {% block content %}
 <p class="crumbs"><a href="{{ url_for('scans') }}">Scans</a> /
   <a href="{{ url_for('findings', scan_id=scan.id) }}">Scan {{ scan.id }}</a> / Fix</p>
-<h1>Fix scan {{ scan.id }}: {{ scan.project_name }}</h1>
-<p class="hint">The whole cycle on one page. Nothing here changes the project: patches are tested
-  on a disposable copy, and you apply a validated diff yourself.</p>
+<div class="page-head">
+  <div>
+    <h1>Fix scan {{ scan.id }}: {{ scan.project_name }}</h1>
+    <p class="lead">The whole cycle on one page. Nothing here changes the project: patches are tested
+      on a disposable copy, and you apply a validated diff yourself.</p>
+  </div>
+</div>
 
 <ol class="steps">
   <li class="{{ 'done' if counts.propose == 0 else 'now' }}">
-    <strong>1 Propose</strong>
+    <strong>Propose</strong>
     <span>{{ counts.total - counts.propose }} of {{ counts.total }} have a patch</span></li>
   <li class="{{ 'now' if counts.decide else ('done' if counts.propose == 0 else '') }}">
-    <strong>2 Decide</strong>
+    <strong>Decide</strong>
     <span>{{ counts.decide }} awaiting your decision</span></li>
   <li class="{{ 'now' if counts.validate else ('done' if counts.validated else '') }}">
-    <strong>3 Validate</strong>
+    <strong>Validate</strong>
     <span>{{ counts.validate }} approved, {{ counts.validated }} validated</span></li>
 </ol>
 
@@ -26,7 +30,7 @@
     does not recognise the code declines, and that finding must be fixed by hand.</p>
   <form method="post" action="{{ url_for('fix_propose', scan_id=scan.id) }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="primary">Propose patches for {{ counts.propose }} finding(s)</button>
+    <div class="buttons"><button type="submit" class="primary">Propose patches for {{ counts.propose }} finding(s)</button></div>
   </form>
 </section>
 {% endif %}
@@ -38,7 +42,7 @@
     <h2>Step 2: read each diff and decide</h2>
     <p class="hint">Approval covers exactly the diff shown and the project as it is now (both
       are hashed). A reason is required to reject. Patches left as "Later" keep waiting.</p>
-    <label>Your name
+    <label class="narrow">Your name
       <input type="text" name="approver" value="{{ approver }}" required>
     </label>
   </section>
@@ -48,16 +52,17 @@
   {% set f = item.finding %}
   {% set p = item.latest_patch %}
   <section class="card finding" id="finding-{{ f.id }}">
-    <h2><a href="{{ url_for('finding', finding_id=f.id) }}">#{{ f.id }}</a> {{ f.pattern }} ({{ f.cwe }})
+    <h2><a href="{{ url_for('finding', finding_id=f.id) }}">#{{ f.id }}</a>
+      <span class="pattern p-{{ f.pattern }}">{{ f.pattern }}</span> <span class="hint">{{ f.cwe }}</span>
       <span class="status s-{{ f.status }}">{{ f.status }}</span></h2>
     <dl class="facts">
       <dt>Location</dt><dd><code>{{ f.file }}:{{ f.line }}</code>{% if f.url %} route <code>{{ f.url }}</code>{% endif %}</dd>
-      <dt>ML score</dt><dd>{{ f.ml_score|score }} <span class="hint">advisory</span>, priority {{ f.priority }}</dd>
+      <dt>ML score</dt><dd>{% if f.ml_score is not none %}<span class="score"><span class="bar b{{ (f.ml_score * 10)|round|int }}"><i></i></span>{{ f.ml_score|score }}</span>{% else %}-{% endif %} <span class="hint">advisory, priority {{ f.priority }}</span></dd>
     </dl>
 
     {% if p %}
-    <p class="hint">Patch {{ p.id }}, hash <code>{{ p.patch_hash[:16] }}...</code></p>
-    <pre class="diff">{% for line in p.diff.splitlines() %}<span class="{{ line|diffclass }}">{{ line }}</span>
+    <div class="patch-head"><h3>Patch {{ p.id }}</h3><span class="hash">hash <code>{{ p.patch_hash[:16] }}...</code></span></div>
+    <pre class="diff">{% for r in p.diff|difflines %}<span class="{{ r.cls }}"><em>{{ r.old }}</em><em>{{ r.new }}</em>{{ r.text }}</span>
     {%- endfor %}</pre>
     {% elif item.can_propose %}
     <p class="hint">No patch yet: run step 1.</p>
@@ -66,10 +71,10 @@
     {% if item.can_decide %}
     <fieldset class="decision">
       <legend>Your decision on patch {{ p.id }}</legend>
-      <div class="buttons">
-        <label class="radio"><input type="radio" name="action_{{ p.id }}" value="approve"> Approve</label>
-        <label class="radio"><input type="radio" name="action_{{ p.id }}" value="reject"> Reject</label>
-        <label class="radio"><input type="radio" name="action_{{ p.id }}" value="later" checked> Later</label>
+      <div class="segmented">
+        <label class="approve"><input type="radio" name="action_{{ p.id }}" value="approve"> Approve</label>
+        <label class="reject"><input type="radio" name="action_{{ p.id }}" value="reject"> Reject</label>
+        <label><input type="radio" name="action_{{ p.id }}" value="later" checked> Later</label>
       </div>
       <label>Reason <span class="hint">(required to reject)</span>
         <textarea name="reason_{{ p.id }}" rows="1"></textarea>
@@ -99,7 +104,7 @@
   {% endfor %}
 
   {% if counts.decide %}
-  <p><button type="submit" class="primary">Record decisions</button></p>
+  <p class="buttons"><button type="submit" class="primary">Record decisions</button></p>
   {% endif %}
 </form>
 
@@ -111,19 +116,19 @@
     deleted. About 10-20 seconds per patch; the page returns when all are done.</p>
   <form method="post" action="{{ url_for('fix_validate', scan_id=scan.id) }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="primary">Validate {{ counts.validate }} approved patch(es)</button>
+    <div class="buttons"><button type="submit" class="primary">Validate {{ counts.validate }} approved patch(es)</button></div>
   </form>
 </section>
 {% endif %}
 
 {% if counts.validated %}
-<section class="card">
+<section class="card apply">
   <h2>Done: {{ counts.validated }} of {{ counts.total }} validated{% if counts.rejected %}, {{ counts.rejected }} rejected{% endif %}</h2>
   <p class="hint">To fix the real project, apply each validated diff from <code>{{ out_dir }}</code>
     yourself, then scan again: the findings will be marked resolved.</p>
   <pre>{% for item in items if item.finding.status == "validated" %}git apply --directory={{ scan.project_name }} {{ diffs[item.latest_patch.id] }}
 {% endfor %}</pre>
-  <p><a class="button" href="{{ url_for('download_report', scan_id=scan.id) }}">Download XLSX report</a></p>
+  <p class="buttons"><a class="button" href="{{ url_for('download_report', scan_id=scan.id) }}">Download XLSX report</a></p>
 </section>
 {% endif %}
 {% endblock %}

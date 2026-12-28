@@ -4,13 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}VulnFix{% endblock %} - VulnFix</title>
+  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="{{ url_for('scans') }}">VulnFix</a>
-    <span class="tagline">Web vulnerability detection and developer-approved remediation</span>
-    <nav><a href="{{ url_for('scans') }}">Scans</a></nav>
+    <a class="brand" href="{{ url_for('scans') }}">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2 4 7v8c0 7.5 5.1 13.2 12 15 6.9-1.8 12-7.5 12-15V7L16 2z" fill="#7aa2f7"/><path d="m10.5 16.5 3.6 3.6 7.4-7.6" fill="none" stroke="#141a26" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      VulnFix
+    </a>
+    <span class="tagline">Detect, propose, approve, validate</span>
+    <nav>
+      <a href="{{ url_for('scans') }}">Scans</a>
+      <span class="local" title="The GUI listens on 127.0.0.1 only">local only</span>
+    </nav>
   </header>
 
   <main>

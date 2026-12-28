@@ -4,15 +4,22 @@
 {% set f = finding %}
 <p class="crumbs"><a href="{{ url_for('scans') }}">Scans</a> /
   <a href="{{ url_for('findings', scan_id=f.scan_id) }}">Scan {{ f.scan_id }}</a> / Finding {{ f.id }}</p>
-<h1>Finding {{ f.id }}: {{ f.pattern }} ({{ f.cwe }})</h1>
+<div class="page-head">
+  <div>
+    <h1>Finding {{ f.id }} <span class="pattern p-{{ f.pattern }}">{{ f.pattern }}</span> <span class="status s-{{ f.status }}">{{ f.status }}</span></h1>
+    <p class="lead">{{ f.cwe }} in <code>{{ f.project_name }}/{{ f.file }}:{{ f.line }}</code></p>
+  </div>
+  <p class="buttons"><a class="button secondary" href="{{ url_for('fix', scan_id=f.scan_id) }}">Fix all findings of scan {{ f.scan_id }}</a></p>
+</div>
 
-<dl class="facts">
-  <dt>Location</dt><dd><code>{{ f.project_name }}/{{ f.file }}:{{ f.line }}</code></dd>
-  <dt>Route</dt><dd>{% if f.url %}<code>{{ f.url }}{% if f.param %}?{{ f.param }}={% endif %}</code>{% else %}-{% endif %}</dd>
-  <dt>Severity</dt><dd>{{ f.severity or "-" }} (priority {{ f.priority }})</dd>
-  <dt>ML score</dt><dd>{{ f.ml_score|score }} <span class="hint">advisory only</span></dd>
-  <dt>Status</dt><dd><span class="status s-{{ f.status }}">{{ f.status }}</span></dd>
-</dl>
+<section class="card">
+  <dl class="facts">
+    <dt>Route</dt><dd>{% if f.url %}<code>{{ f.url }}{% if f.param %}?{{ f.param }}={% endif %}</code>{% else %}<span class="hint">module level (no route)</span>{% endif %}</dd>
+    <dt>Severity</dt><dd>{% if f.severity %}<span class="sev sev-{{ f.severity }}">{{ f.severity }}</span>{% else %}-{% endif %} <span class="hint">priority {{ f.priority }}</span></dd>
+    <dt>ML score</dt><dd>{% if f.ml_score is not none %}<span class="score"><span class="bar b{{ (f.ml_score * 10)|round|int }}"><i></i></span>{{ f.ml_score|score }}</span>{% else %}-{% endif %} <span class="hint">advisory only</span></dd>
+    <dt>Scanned</dt><dd>{{ f.scan_started }} (UTC)</dd>
+  </dl>
+</section>
 
 {% if can_propose %}
 <section class="card">
@@ -21,16 +28,18 @@
     Nothing is changed. If the code is not a shape the template knows, it declines.</p>
   <form method="post" action="{{ url_for('propose', finding_id=f.id) }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="primary">Propose patch</button>
+    <div class="buttons"><button type="submit" class="primary">Propose patch</button></div>
   </form>
 </section>
 {% endif %}
 
 {% if latest_patch %}
 <section class="card">
-  <h2>Patch {{ latest_patch.id }}</h2>
-  <p class="hint">Patch hash <code>{{ latest_patch.patch_hash }}</code></p>
-  <pre class="diff">{% for line in latest_patch.diff.splitlines() %}<span class="{{ line|diffclass }}">{{ line }}</span>
+  <div class="patch-head">
+    <h2>Patch {{ latest_patch.id }}</h2>
+    <span class="hash">proposed {{ latest_patch.created_at }} (UTC), hash <code>{{ latest_patch.patch_hash[:16] }}...</code></span>
+  </div>
+  <pre class="diff">{% for r in latest_patch.diff|difflines %}<span class="{{ r.cls }}"><em>{{ r.old }}</em><em>{{ r.new }}</em>{{ r.text }}</span>
   {%- endfor %}</pre>
 
   {% if can_decide %}
@@ -70,7 +79,7 @@
     Takes about 10-20 seconds.</p>
   <form method="post" action="{{ url_for('validate', patch_id=latest_patch.id) }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="primary">Validate</button>
+    <div class="buttons"><button type="submit" class="primary">Validate</button></div>
   </form>
   {% endif %}
 
@@ -99,24 +108,24 @@
 {% endif %}
 
 {% if patches|length > 1 or (latest_patch and latest_patch.approvals|length > 1) %}
-<section>
-  <h2>History</h2>
-  <table>
-    <thead><tr><th scope="col">Patch</th><th scope="col">Proposed (UTC)</th><th scope="col">Decision</th>
-               <th scope="col">By</th><th scope="col">Reason</th></tr></thead>
-    <tbody>
-      {% for p in patches %}
-        {% for a in p.approvals or [None] %}
-        <tr>
-          <td>{{ p.id }}</td><td>{{ p.created_at }}</td>
-          <td>{{ a.decision if a else "awaiting decision" }}</td>
-          <td>{{ a.approver if a else "-" }}</td>
-          <td>{{ (a.reason or "-") if a else "-" }}</td>
-        </tr>
-        {% endfor %}
+<h2>History</h2>
+<div class="table-wrap">
+<table>
+  <thead><tr><th scope="col">Patch</th><th scope="col">Proposed (UTC)</th><th scope="col">Decision</th>
+             <th scope="col">By</th><th scope="col">Reason</th></tr></thead>
+  <tbody>
+    {% for p in patches %}
+      {% for a in p.approvals or [None] %}
+      <tr>
+        <td>{{ p.id }}</td><td>{{ p.created_at }}</td>
+        <td>{% if a %}<span class="status s-{{ a.decision }}">{{ a.decision }}</span>{% else %}<span class="status">awaiting decision</span>{% endif %}</td>
+        <td>{{ a.approver if a else "-" }}</td>
+        <td>{{ (a.reason or "-") if a else "-" }}</td>
+      </tr>
       {% endfor %}
-    </tbody>
-  </table>
-</section>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
 {% endif %}
 {% endblock %}
